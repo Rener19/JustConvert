@@ -2,7 +2,7 @@
 
 **JustConvert** is a simple, lightweight, and user-friendly YouTube video and playlist downloader with a built-in converter. It allows you to easily grab your favorite content in either high-quality video (MP4) or audio-only (MP3) formats.
 
-[Download it here](JustConvert.exe)
+[![Download JustConvert.exe](https://img.shields.io/badge/Download-JustConvert.exe-F27121?style=for-the-badge&logo=windows&logoColor=white&labelColor=0F6A91)](https://github.com/Rener19/JustConvert/raw/main/JustConvert.exe)
  
 > This is my **very first personal project**! I built this as my project for my [Harvard CS50P Final Project](https://certificates.cs50.io/7b1610ec-ad37-46dd-9ce8-952b51d46de0.pdf?size=letter)
 
@@ -13,7 +13,7 @@
 - **Video & Playlist Support:** Download individual videos or entire YouTube playlists.
 - **MP4 & MP3 Formats:** Choose the exact available video/audio streams for MP4, or convert audio streams to 320 kbps MP3.
 - **Modern Dark UI:** Custom dark Tkinter interface with anti-aliased controls, scrollable stream selectors, dark modal dialogs, and an **Open Folder** shortcut.
-- **Asynchronous & Resilient Downloads:** Multi-threaded fetching/downloading keeps the GUI responsive, with automatic client fallback if a stream returns HTTP 403.
+- **Asynchronous & Resilient Downloads:** Multi-threaded fetching/downloading keeps the GUI responsive, with automatic client fallback, playlist retry passes, and collision-safe filenames.
 
 ---
 

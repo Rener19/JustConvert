@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from tkinter import END, Canvas, Entry, PhotoImage, Tk, filedialog
 
 from downloader import (
@@ -16,6 +17,7 @@ from downloader import (
     pick_best_stream,
     resource_path,
     sanitize_title,
+    unique_output_path,
 )
 from ui_widgets import (
     COLORS,
@@ -469,7 +471,7 @@ class JustConvertApp:
             self._set_checkmark(False)
             self.progress_bar.set_progress(0)
 
-    def _finish_download(self, out_path: str, is_folder: bool, summary: str, msg: str):
+    def _finish_download(self, out_path: str, is_folder: bool, summary: str, msg: str, dialog_kind: str = "success"):
         self._lock_download(False)
         self.last_output_path, self.last_output_is_folder = out_path, is_folder
         self.open_folder_btn.set_disabled(False)
@@ -478,7 +480,8 @@ class JustConvertApp:
         self._set_checkmark(True)
         self._set_text(self.file_info_text_id, summary, COLORS["text_muted"])
         self._reset_ui(clear_url=True, keep_last_result=True)
-        DarkDialog.show(self.root, "Download Complete", msg, kind="success")
+        title = "Download Complete" if dialog_kind == "success" else "Completed with Skipped Items"
+        DarkDialog.show(self.root, title, msg, kind=dialog_kind)
 
     def _fail_download(self, status: str, title: str, err: str):
         self._lock_download(False)
@@ -507,24 +510,55 @@ class JustConvertApp:
 
     def _download_playlist_bg(self, urls: list[str], ft: int, folder: str):
         total, done, ext = len(urls), 0, get_extension(ft)
+        used_paths: set[str] = set()
+        failed: list[tuple[int, str, str]] = []
+
+        def process_one(label: str, counter: str, v_url: str):
+            self._ui(lambda: (self._set_text(self.pl_counter_id, counter), self._set_text(self.status_text_id, f"{label}Fetching video...", COLORS["text"]), self.progress_bar.set_progress(0)))
+            pl_vid = fetch_youtube(v_url)
+            best_aud = pick_best_stream(pl_vid, "audio", prefer_mp4=True)
+            if not best_aud:
+                raise ValueError("No audio stream found")
+            best_vid = pick_best_stream(pl_vid, "video", prefer_mp4=True) if ft == 0 else None
+            out_path = unique_output_path(folder, pl_vid.title, ext, used_paths)
+            self._run_item(pl_vid, best_vid.itag if best_vid else 0, best_aud.itag, out_path, prefix=label)
+
         try:
             for idx, v_url in enumerate(urls, start=1):
                 if self.app_closed:
                     return
                 try:
-                    self._ui(lambda i=idx: (self._set_text(self.pl_counter_id, f"Downloading {i} / {total}"), self._set_text(self.status_text_id, f"[{i}/{total}] Fetching video...", COLORS["text"]), self.progress_bar.set_progress(0)))
-                    pl_vid = fetch_youtube(v_url)
-                    best_aud = pick_best_stream(pl_vid, "audio", prefer_mp4=True)
-                    if not best_aud:
-                        continue
-                    best_vid = pick_best_stream(pl_vid, "video", prefer_mp4=True) if ft == 0 else None
-                    out_path = os.path.join(folder, f"{sanitize_title(pl_vid.title)}{ext}")
-                    self._run_item(pl_vid, best_vid.itag if best_vid else 0, best_aud.itag, out_path, prefix=f"[{idx}/{total}] ")
+                    process_one(f"[{idx}/{total}] ", f"Downloading {idx} / {total}", v_url)
                     done += 1
                 except Exception as item_err:
-                    print(f"Skipping playlist item {idx}: {item_err}")
+                    failed.append((idx, v_url, str(item_err)))
+                if idx < total:
+                    time.sleep(0.4)
+
+            # Automatic second retry pass for any items that hit transient errors
+            still_failed: list[tuple[int, str]] = []
+            if failed and not self.app_closed:
+                time.sleep(2.0)
+                for r_idx, (orig_idx, v_url, _prev_err) in enumerate(failed, start=1):
+                    if self.app_closed:
+                        return
+                    try:
+                        process_one(f"[Retry {r_idx}/{len(failed)}] ", f"Retrying {r_idx} / {len(failed)}", v_url)
+                        done += 1
+                    except Exception as retry_err:
+                        still_failed.append((orig_idx, str(retry_err)))
+                    if r_idx < len(failed):
+                        time.sleep(0.8)
+
             summary = f"{done}/{total} files saved in {os.path.basename(folder) or folder}"
-            self._ui(lambda: self._finish_download(folder, True, summary, "Your playlist download has been finished!"))
+            if still_failed:
+                lines = [f"#{i}: {truncate_text(err, 42)}" for i, err in still_failed[:4]]
+                if len(still_failed) > 4:
+                    lines.append(f"...and {len(still_failed) - 4} more.")
+                msg = f"Downloaded {done} of {total} videos.\nSkipped:\n" + "\n".join(lines)
+                self._ui(lambda: self._finish_download(folder, True, summary, msg, dialog_kind="warning"))
+            else:
+                self._ui(lambda: self._finish_download(folder, True, summary, f"All {done} playlist files have been downloaded!"))
         except Exception as e:
             err = str(e)
             self._ui(lambda: self._fail_download("Playlist download failed", "Playlist Download Failed", err))

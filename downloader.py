@@ -9,14 +9,32 @@ from pytubefix import YouTube
 from pytubefix.contrib.playlist import Playlist
 
 CLIENTS = (None, "ANDROID_VR", "IOS", "TV", "MWEB", "WEB")
+_RETRY_HINTS = ("403", "429", "500", "502", "503", "504", "timeout", "timed out", "reset", "incomplete", "urlopen", "disconnected", "ssl")
 
 
 def is_playlist(url: str) -> bool:
     return "playlist?" in url or "/playlist" in url
 
 
-def sanitize_title(title: str) -> str:
-    return "".join(c for c in title if c.isalnum() or c in " -_").rstrip() or "JustConvert_Output"
+def sanitize_title(title: str, max_len: int = 120) -> str:
+    cleaned = "".join(c for c in title if c.isalnum() or c in " -_").strip(" .")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" .")
+    return cleaned or "JustConvert_Output"
+
+
+def unique_output_path(folder: str, title: str, ext: str, used: set[str]) -> str:
+    """Return a Windows-safe unique output path inside folder, avoiding playlist overwrites."""
+    max_name = max(24, min(120, 235 - len(folder) - len(ext)))
+    base = sanitize_title(title, max_len=max_name)
+    candidate = os.path.join(folder, f"{base}{ext}")
+    n = 2
+    while candidate.lower() in used:
+        suffix = f" ({n})"
+        candidate = os.path.join(folder, f"{base[: max_name - len(suffix)].rstrip()}{suffix}{ext}")
+        n += 1
+    used.add(candidate.lower())
+    return candidate
 
 
 def get_extension(file_type: int) -> str:
@@ -42,7 +60,7 @@ def resource_path(relative_path: str) -> str:
 
 def fetch_youtube(url: str) -> YouTube:
     last_err = None
-    for client in CLIENTS[:3]:
+    for client in CLIENTS:
         try:
             yt = YouTube(url, client=client) if client else YouTube(url)
             _ = yt.title, yt.streams
@@ -69,6 +87,13 @@ def extract_streams(yt: YouTube, kind: str) -> dict[str, int]:
     return {f"{s.abr}  {s.audio_codec}": s.itag for s in streams}
 
 
+def _res_num(stream) -> int:
+    try:
+        return int((getattr(stream, "resolution", None) or "0p").replace("p", ""))
+    except Exception:
+        return 0
+
+
 def pick_best_stream(yt: YouTube, kind: str, target_res: str | None = None, prefer_mp4: bool = False):
     if kind == "video":
         if target_res:
@@ -76,14 +101,17 @@ def pick_best_stream(yt: YouTube, kind: str, target_res: str | None = None, pref
             if match:
                 return match
         if prefer_mp4:
-            mp4 = yt.streams.filter(only_video=True, mime_type="video/mp4").order_by("resolution").desc().first()
-            if mp4:
-                return mp4
-        return (
-            yt.streams.filter(only_video=True).order_by("resolution").desc().first()
-            or yt.streams.get_highest_resolution(progressive=False)
-            or yt.streams.filter(type="video").order_by("resolution").desc().first()
-        )
+            mp4s = list(yt.streams.filter(only_video=True, mime_type="video/mp4"))
+            if mp4s:
+                # Prefer highest resolution, breaking ties in favor of H.264 (avc1) for reliable MP4 copy-muxing
+                mp4s.sort(key=lambda s: (_res_num(s), 1 if "avc1" in (getattr(s, "video_codec", "") or "").lower() else 0), reverse=True)
+                return mp4s[0]
+        vids = list(yt.streams.filter(only_video=True)) or list(yt.streams.filter(type="video"))
+        if vids:
+            vids.sort(key=_res_num, reverse=True)
+            return vids[0]
+        return yt.streams.get_highest_resolution(progressive=False)
+
     if prefer_mp4:
         mp4 = yt.streams.filter(only_audio=True, mime_type="audio/mp4").order_by("abr").desc().first()
         if mp4:
@@ -94,9 +122,28 @@ def pick_best_stream(yt: YouTube, kind: str, target_res: str | None = None, pref
     )
 
 
+def _remove_files(paths: list[str]):
+    for p in paths:
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def _download_temp(stream, prefix: str) -> str:
     fname = f"jc_{prefix}_{os.getpid()}_{int(time.time() * 1000)}.tmp"
-    return stream.download(output_path=tempfile.gettempdir(), filename=fname)
+    out = os.path.join(tempfile.gettempdir(), fname)
+    try:
+        return stream.download(output_path=tempfile.gettempdir(), filename=fname)
+    except Exception:
+        _remove_files([out])
+        raise
+
+
+def _is_retryable(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(h in msg for h in _RETRY_HINTS)
 
 
 def _download_with_fallback(yt: YouTube, itag: int, kind: str, prefix: str, on_prog) -> str:
@@ -107,15 +154,16 @@ def _download_with_fallback(yt: YouTube, itag: int, kind: str, prefix: str, on_p
     try:
         return _download_temp(stream, prefix)
     except Exception as e:
-        if "403" not in str(e):
+        if not _is_retryable(e):
             raise
         last_err = e
 
     url = getattr(yt, "watch_url", None) or f"https://www.youtube.com/watch?v={yt.video_id}"
     for client in CLIENTS[1:]:
+        time.sleep(0.6)
         try:
             alt = YouTube(url, client=client, on_progress_callback=on_prog)
-            s = alt.streams.get_by_itag(itag) or pick_best_stream(alt, kind, target_res=target_res)
+            s = alt.streams.get_by_itag(itag) or pick_best_stream(alt, kind, target_res=target_res, prefer_mp4=True)
             if s:
                 return _download_temp(s, prefix)
         except Exception as retry_err:
@@ -123,17 +171,13 @@ def _download_with_fallback(yt: YouTube, itag: int, kind: str, prefix: str, on_p
     raise last_err
 
 
-def _run_ffmpeg(cmd: list[str], err_msg: str, temp_files: list[str]):
+def _run_ffmpeg(cmd: list[str], err_msg: str, temp_files: list[str], fallback_cmd: list[str] | None = None):
     try:
         if subprocess.run(cmd, creationflags=CREATE_NO_WINDOW, capture_output=True).returncode != 0:
-            raise RuntimeError(err_msg)
+            if not fallback_cmd or subprocess.run(fallback_cmd, creationflags=CREATE_NO_WINDOW, capture_output=True).returncode != 0:
+                raise RuntimeError(err_msg)
     finally:
-        for p in temp_files:
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+        _remove_files(temp_files)
 
 
 def download_and_convert(yt: YouTube, vid_itag: int, aud_itag: int, output_path: str, on_progress, on_status):
@@ -160,11 +204,16 @@ def download_and_convert(yt: YouTube, vid_itag: int, aud_itag: int, output_path:
 
         phase[:] = [65.0, 0.23, "Downloading audio"]
         on_status(65, "Downloading audio  •  65%")
-        a_path = _download_with_fallback(yt, aud_itag, "audio", "aud", prog_cb)
+        try:
+            a_path = _download_with_fallback(yt, aud_itag, "audio", "aud", prog_cb)
+        except Exception:
+            _remove_files([v_path])
+            raise
 
         on_status(92, "Combining video & audio...")
-        cmd = [ffmpeg, "-y", "-i", v_path, "-i", a_path, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", "-strict", "experimental", output_path]
-        _run_ffmpeg(cmd, "FFmpeg failed while merging video and audio.", [v_path, a_path])
+        copy_cmd = [ffmpeg, "-y", "-i", v_path, "-i", a_path, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", "-strict", "experimental", output_path]
+        reenc_cmd = [ffmpeg, "-y", "-i", v_path, "-i", a_path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart", output_path]
+        _run_ffmpeg(copy_cmd, "FFmpeg failed while merging video and audio.", [v_path, a_path], fallback_cmd=reenc_cmd)
     else:
         if not yt.streams.get_by_itag(aud_itag):
             raise ValueError("Selected audio stream is no longer available.")
