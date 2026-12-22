@@ -1,0 +1,177 @@
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from subprocess import CREATE_NO_WINDOW
+
+from pytubefix import YouTube
+from pytubefix.contrib.playlist import Playlist
+
+CLIENTS = (None, "ANDROID_VR", "IOS", "TV", "MWEB", "WEB")
+
+
+def is_playlist(url: str) -> bool:
+    return "playlist?" in url or "/playlist" in url
+
+
+def sanitize_title(title: str) -> str:
+    return "".join(c for c in title if c.isalnum() or c in " -_").rstrip() or "JustConvert_Output"
+
+
+def get_extension(file_type: int) -> str:
+    if file_type == 0:
+        return ".mp4"
+    if file_type == 1:
+        return ".mp3"
+    raise ValueError("Invalid file type")
+
+
+def format_file_size(num_bytes: int) -> str:
+    for unit, limit in (("B", 1024), ("KB", 1024**2), ("MB", 1024**3)):
+        if num_bytes < limit:
+            val = num_bytes / (limit / 1024)
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+    return f"{num_bytes / (1024**3):.2f} GB"
+
+
+def resource_path(relative_path: str) -> str:
+    """Resolve asset path in both development and PyInstaller bundles."""
+    return os.path.join(getattr(sys, "_MEIPASS", os.path.abspath(".")), relative_path)
+
+
+def fetch_youtube(url: str) -> YouTube:
+    last_err = None
+    for client in CLIENTS[:3]:
+        try:
+            yt = YouTube(url, client=client) if client else YouTube(url)
+            _ = yt.title, yt.streams
+            return yt
+        except Exception as e:
+            last_err = e
+    raise last_err or ValueError("Could not retrieve video streams.")
+
+
+def fetch_playlist(url: str) -> tuple[Playlist, list[str]]:
+    pl = Playlist(url)
+    urls = list(pl.video_urls)
+    if not urls:
+        raise ValueError("No videos found in this playlist, or the playlist is private.")
+    _ = pl.title
+    return pl, urls
+
+
+def extract_streams(yt: YouTube, kind: str) -> dict[str, int]:
+    if kind == "video":
+        streams = yt.streams.filter(only_video=True) or yt.streams.filter(type="video")
+        return {f"{s.resolution}  {s.video_codec}": s.itag for s in streams}
+    streams = yt.streams.filter(only_audio=True) or yt.streams.filter(type="audio")
+    return {f"{s.abr}  {s.audio_codec}": s.itag for s in streams}
+
+
+def pick_best_stream(yt: YouTube, kind: str, target_res: str | None = None, prefer_mp4: bool = False):
+    if kind == "video":
+        if target_res:
+            match = yt.streams.filter(only_video=True, res=target_res).first()
+            if match:
+                return match
+        if prefer_mp4:
+            mp4 = yt.streams.filter(only_video=True, mime_type="video/mp4").order_by("resolution").desc().first()
+            if mp4:
+                return mp4
+        return (
+            yt.streams.filter(only_video=True).order_by("resolution").desc().first()
+            or yt.streams.get_highest_resolution(progressive=False)
+            or yt.streams.filter(type="video").order_by("resolution").desc().first()
+        )
+    if prefer_mp4:
+        mp4 = yt.streams.filter(only_audio=True, mime_type="audio/mp4").order_by("abr").desc().first()
+        if mp4:
+            return mp4
+    return (
+        yt.streams.filter(only_audio=True).order_by("abr").desc().first()
+        or yt.streams.filter(type="audio").order_by("abr").desc().first()
+    )
+
+
+def _download_temp(stream, prefix: str) -> str:
+    fname = f"jc_{prefix}_{os.getpid()}_{int(time.time() * 1000)}.tmp"
+    return stream.download(output_path=tempfile.gettempdir(), filename=fname)
+
+
+def _download_with_fallback(yt: YouTube, itag: int, kind: str, prefix: str, on_prog) -> str:
+    stream = yt.streams.get_by_itag(itag)
+    if not stream:
+        raise ValueError(f"Selected {kind} stream is no longer available.")
+    target_res = getattr(stream, "resolution", None)
+    try:
+        return _download_temp(stream, prefix)
+    except Exception as e:
+        if "403" not in str(e):
+            raise
+        last_err = e
+
+    url = getattr(yt, "watch_url", None) or f"https://www.youtube.com/watch?v={yt.video_id}"
+    for client in CLIENTS[1:]:
+        try:
+            alt = YouTube(url, client=client, on_progress_callback=on_prog)
+            s = alt.streams.get_by_itag(itag) or pick_best_stream(alt, kind, target_res=target_res)
+            if s:
+                return _download_temp(s, prefix)
+        except Exception as retry_err:
+            last_err = retry_err
+    raise last_err
+
+
+def _run_ffmpeg(cmd: list[str], err_msg: str, temp_files: list[str]):
+    try:
+        if subprocess.run(cmd, creationflags=CREATE_NO_WINDOW, capture_output=True).returncode != 0:
+            raise RuntimeError(err_msg)
+    finally:
+        for p in temp_files:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+def download_and_convert(yt: YouTube, vid_itag: int, aud_itag: int, output_path: str, on_progress, on_status):
+    """Download selected stream(s) and merge/convert with bundled ffmpeg.exe."""
+    ffmpeg = resource_path("ffmpeg.exe")
+    if os.path.exists(output_path):
+        os.remove(output_path)
+
+    phase = [0.0, 1.0, "Downloading"]
+
+    def prog_cb(stream, _chunk, remaining):
+        total = stream.filesize or 1
+        pct = phase[0] + (max(0, total - remaining) / total) * 100.0 * phase[1]
+        on_progress(pct, f"{phase[2]}  •  {int(min(99, pct))}%")
+
+    yt.register_on_progress_callback(prog_cb)
+
+    if vid_itag:
+        if not yt.streams.get_by_itag(vid_itag) or not yt.streams.get_by_itag(aud_itag):
+            raise ValueError("Selected video or audio stream is no longer available.")
+        phase[:] = [0.0, 0.65, "Downloading video"]
+        on_status(0, "Downloading video  •  0%")
+        v_path = _download_with_fallback(yt, vid_itag, "video", "vid", prog_cb)
+
+        phase[:] = [65.0, 0.23, "Downloading audio"]
+        on_status(65, "Downloading audio  •  65%")
+        a_path = _download_with_fallback(yt, aud_itag, "audio", "aud", prog_cb)
+
+        on_status(92, "Combining video & audio...")
+        cmd = [ffmpeg, "-y", "-i", v_path, "-i", a_path, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", "-strict", "experimental", output_path]
+        _run_ffmpeg(cmd, "FFmpeg failed while merging video and audio.", [v_path, a_path])
+    else:
+        if not yt.streams.get_by_itag(aud_itag):
+            raise ValueError("Selected audio stream is no longer available.")
+        phase[:] = [0.0, 0.75, "Downloading audio"]
+        on_status(0, "Downloading audio  •  0%")
+        raw = _download_with_fallback(yt, aud_itag, "audio", "raw_aud", prog_cb)
+
+        on_status(86, "Converting audio to MP3...")
+        cmd = [ffmpeg, "-y", "-i", raw, "-vn", "-c:a", "libmp3lame", "-b:a", "320k", output_path]
+        _run_ffmpeg(cmd, "FFmpeg failed while converting audio to MP3.", [raw])

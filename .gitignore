@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PyInstaller build artifacts (keep JustConvert.spec and root JustConvert.exe)
+build/
+dist/
+
+# IDEs & Editors
+.idea/
+.vscode/
+
+# AI / Local Agent files
+.agent/
+GEMINI.md
+
+# OS / Temp files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

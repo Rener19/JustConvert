@@ -11,29 +11,38 @@
 ## ✨ Features
 
 - **Video & Playlist Support:** Download individual videos or entire YouTube playlists.
-- **MP4 & MP3 Formats:** Choose the specific available quality and format of your audio and video files
-- **Asynchronous Downloads:** A multi-threaded architecture ensures the GUI stays responsive during the download process.
-- **Clean UI:** Simple, no-nonsense interface built with Tkinter.
+- **MP4 & MP3 Formats:** Choose the exact available video/audio streams for MP4, or convert audio streams to 320 kbps MP3.
+- **Modern Dark UI:** Custom dark Tkinter interface with anti-aliased controls, scrollable stream selectors, dark modal dialogs, and an **Open Folder** shortcut.
+- **Asynchronous & Resilient Downloads:** Multi-threaded fetching/downloading keeps the GUI responsive, with automatic client fallback if a stream returns HTTP 403.
 
 ---
 
 ## 🛠️ Built With
 
-- **[Python](https://www.python.org/):** The core programming language.
-- **[Tkinter](https://docs.python.org/3/library/tkinter.html):** Used for the graphical user interface.
-- **[Pytubefix](https://github.com/JuanBindez/pytubefix):** A library used to interact with YouTube's API and handle downloads.
-- **[FFmpeg](https://ffmpeg.org/):** The engine used for merging and converting media streams.
-- **[PyInstaller](https://pyinstaller.org/):** Used to bundle the script into a standalone Windows executable.
+- **[Python](https://www.python.org/):** Core application (`app.py`, `ui_widgets.py`, `downloader.py`).
+- **[Tkinter](https://docs.python.org/3/library/tkinter.html):** Custom dark desktop interface with zero extra GUI dependencies.
+- **[Pytubefix](https://github.com/JuanBindez/pytubefix):** YouTube stream fetching and downloading.
+- **[FFmpeg](https://ffmpeg.org/):** Merging video/audio streams and converting audio to MP3.
+- **[PyInstaller](https://pyinstaller.org/):** Packaging into a standalone Windows executable (`JustConvert.exe`).
 
 ---
 
 ## 📖 How to Use
 
-1. **Enter URL:** Paste the YouTube video or playlist link into the text box.
-2. **Choose Format:** Select either **mp4** or **mp3** at the top.
-3. **Select Quality:** Choose your preferred resolution or bitrate from the dropdown menus that appear. (Note: When downloading a playlist the highest quality available is automatically used)
-4. **Download:** Click the "Download" button and select your destination folder.
-5. **Wait:** The progress bar will keep you updated. Once finished, you'll receive a confirmation message!
+1. **Enter URL:** Paste a YouTube video or playlist link into the input bar and click **Fetch** (or press `Enter`).
+2. **Choose Format:** Toggle between **MP4** and **MP3**.
+3. **Select Quality:** Pick your preferred video and audio streams from the dropdown menus. *(Playlists automatically use the highest available quality.)*
+4. **Download:** Click **Download** and choose your output file or destination folder.
+5. **Open or Reset:** Follow live progress on the progress bar — once finished, click **Open Folder** to jump straight to your file, or click **Reset** for another link.
+
+### Running from Source
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+python app.py
+```
 
 ---
 
