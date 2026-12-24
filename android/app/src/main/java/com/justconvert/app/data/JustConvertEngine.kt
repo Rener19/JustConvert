@@ -33,7 +33,6 @@ class JustConvertEngine(
 
     private fun YoutubeDLRequest.applyCommonOptions(playerClient: String? = null) {
         addOption("--no-warnings")
-        addOption("--no-check-certificates")
         addOption("--cache-dir", ytDlpCacheDir.absolutePath)
         addOption("--remote-components", "ejs:github")
         if (!playerClient.isNullOrBlank()) {
@@ -45,6 +44,9 @@ class JustConvertEngine(
         url: String,
         processId: String = "fetch_${System.currentTimeMillis()}",
     ): MediaInfo = withContext(Dispatchers.IO) {
+        require(MediaParser.isValidYouTubeUrl(url)) {
+            "Please enter a valid YouTube video or playlist link."
+        }
         awaitReady()
         val isPlaylist = MediaParser.isPlaylistUrl(url)
         val req = YoutubeDLRequest(url).apply {
@@ -76,6 +78,9 @@ class JustConvertEngine(
         processId: String,
         onProgress: (percent: Float, phase: String) -> Unit,
     ): DownloadRecord = withContext(Dispatchers.IO) {
+        require(MediaParser.isValidYouTubeUrl(url)) {
+            "Only valid YouTube links are supported."
+        }
         awaitReady()
 
         // Try default yt-dlp strategy first, then fallback player clients on 403 / muxer incompatibility

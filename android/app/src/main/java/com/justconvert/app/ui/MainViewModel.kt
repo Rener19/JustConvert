@@ -180,9 +180,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun fetchMedia() {
         val raw = _uiState.value.urlInput.trim()
-        val url = MediaParser.extractUrl(raw) ?: raw
-        if (url.isBlank()) {
-            _uiState.update { it.copy(fetchError = "Paste a YouTube video or playlist link first.") }
+        val url = MediaParser.extractUrl(raw)
+        if (url.isNullOrBlank() || !MediaParser.isValidYouTubeUrl(url)) {
+            _uiState.update { it.copy(fetchError = "Please enter a valid YouTube video or playlist link.") }
             return
         }
         if (downloadState.value is DownloadState.Active) {

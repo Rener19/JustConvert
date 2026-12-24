@@ -1,15 +1,35 @@
 package com.justconvert.app.data
 
 import org.json.JSONObject
+import java.net.URI
 import java.util.Locale
 
 object MediaParser {
 
     private val urlRegex = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
+    private val allowedYouTubeHosts = setOf(
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtu.be",
+    )
 
     fun extractUrl(rawText: String?): String? {
         if (rawText.isNullOrBlank()) return null
         return urlRegex.find(rawText.trim())?.value?.trimEnd('.', ',', ')', ']')
+    }
+
+    fun isValidYouTubeUrl(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.startsWith("-")) return false
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.US)
+            val host = uri.host?.lowercase(Locale.US)
+            (scheme == "https" || scheme == "http") && host != null && host in allowedYouTubeHosts
+        }.getOrDefault(false)
     }
 
     fun isPlaylistUrl(url: String): Boolean {

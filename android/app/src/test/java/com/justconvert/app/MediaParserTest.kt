@@ -32,6 +32,20 @@ class MediaParserTest {
     }
 
     @Test
+    fun isValidYouTubeUrl_acceptsYouTubeAndRejectsInjectionOrNonHttp() {
+        assertTrue(MediaParser.isValidYouTubeUrl("https://www.youtube.com/watch?v=jNQXAC9IVRw"))
+        assertTrue(MediaParser.isValidYouTubeUrl("https://youtu.be/jNQXAC9IVRw?si=abc"))
+        assertTrue(MediaParser.isValidYouTubeUrl("https://m.youtube.com/shorts/abc123"))
+        assertTrue(MediaParser.isValidYouTubeUrl("https://music.youtube.com/playlist?list=PL123"))
+
+        assertFalse(MediaParser.isValidYouTubeUrl("--exec=id"))
+        assertFalse(MediaParser.isValidYouTubeUrl("file:///etc/passwd"))
+        assertFalse(MediaParser.isValidYouTubeUrl("https://example.com/watch?v=123"))
+        assertFalse(MediaParser.isValidYouTubeUrl("javascript:alert(1)"))
+        assertFalse(MediaParser.isValidYouTubeUrl("   "))
+    }
+
+    @Test
     fun sanitizeAndUniqueFileName_preventsCollisionsAndLongPaths() {
         assertEquals("My Video Part 1", MediaParser.sanitizeFileName("My Video: Part #1!  "))
         assertEquals("JustConvert_Output", MediaParser.sanitizeFileName("🔥🔥🔥..."))

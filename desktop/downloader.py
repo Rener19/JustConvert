@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from subprocess import CREATE_NO_WINDOW
 
@@ -66,7 +67,10 @@ def fetch_thumbnail_bytes(url: str | None, timeout: float = 8.0) -> bytes | None
     if not url:
         return None
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        req = urllib.request.Request(url.strip(), headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except Exception:
