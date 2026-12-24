@@ -7,6 +7,7 @@ import time
 from tkinter import END, Canvas, Entry, PhotoImage, Tk, filedialog
 
 from downloader import (
+    DownloadCancelled,
     download_and_convert,
     extract_streams,
     fetch_playlist,
@@ -81,6 +82,7 @@ class JustConvertApp:
             self._header_logo = self._icon.subsample(max(1, round(self._icon.width() / 32)))
 
         self.is_processing = self.is_downloading = self.is_completed = self.app_closed = False
+        self._cancel_event = threading.Event()
         self.current_yt = self.current_playlist = self.vidtag = self.audtag = None
         self.current_playlist_items: list[dict] = []
         self.mp4_options: dict[str, int] = {}
@@ -198,6 +200,7 @@ class JustConvertApp:
         self.open_folder_btn = StyledButton(self.bottom_bar, "Open Folder", 106, 32, 7, "secondary", self._on_open_folder)
         self.open_folder_btn.place(x=content_w - 106, y=35)
         self.open_folder_btn.set_disabled(True)
+        self.cancel_btn = StyledButton(self.bottom_bar, "Cancel", 106, 32, 7, "danger", self._on_cancel_download)
         self.file_info_text_id = self.bottom_bar.create_text(
             0, 72, text="MP4 merges video + audio  •  MP3 converts at 320 kbps",
             anchor="w", fill=COLORS["text_muted"], font=(FONT_FAMILY, 8),
@@ -384,6 +387,7 @@ class JustConvertApp:
     def _on_closing(self):
         if self.is_downloading and not DarkDialog.confirm(self.root, "Confirm Exit", "A download is still in progress.\nAre you sure you want to close the app?"):
             return
+        self._cancel_event.set()
         self.app_closed = True
         try:
             self.root.quit()
@@ -646,10 +650,28 @@ class JustConvertApp:
             self._lock_download(True)
             threading.Thread(target=self._download_single_bg, args=(self.current_yt, ft, self.vidtag, self.audtag, path), daemon=True).start()
 
+    def _on_cancel_download(self):
+        if not self.is_downloading or self._cancel_event.is_set():
+            return
+        self._cancel_event.set()
+        self.cancel_btn.set_disabled(True)
+        self.cancel_btn.set_text("Cancelling...")
+        self._set_status("Cancelling download...", COLORS["text_secondary"])
+
     def _lock_download(self, locked: bool):
         self.is_downloading = locked
+        if locked:
+            self._cancel_event.clear()
+            self.open_folder_btn.place_forget()
+            self.cancel_btn.set_text("Cancel")
+            self.cancel_btn.set_disabled(False)
+            self.cancel_btn.place(x=(self.WINDOW_W - 48) - 106, y=35)
+        else:
+            self.cancel_btn.place_forget()
+            self.open_folder_btn.place(x=(self.WINDOW_W - 48) - 106, y=35)
+            self.open_folder_btn.set_disabled(not bool(self.last_output_path))
         self.download_btn.set_disabled(locked)
-        self.download_btn.set_text("Working..." if locked else "Download")
+        self.download_btn.set_text("Working..." if locked else self._ready_download_label())
         self.format_toggle.set_disabled(locked)
         self.reset_btn.set_disabled(locked)
         self.playlist_checklist.set_disabled(locked)
@@ -659,9 +681,28 @@ class JustConvertApp:
             self._set_checkmark(False)
             self.progress_bar.set_progress(0)
 
+    def _ready_download_label(self) -> str:
+        if self.current_playlist:
+            sel = self.playlist_checklist.selected_count()
+            return f"Download ({sel})" if sel > 0 else "Select videos"
+        if self.current_yt:
+            return f"Download {self.format_toggle.value}"
+        return "Download"
+
+    def _on_download_cancelled(self):
+        self._lock_download(False)
+        if self.current_playlist and self.playlist_checklist.selected_count() == 0:
+            self.download_btn.set_disabled(True)
+        self.progress_bar.set_progress(0)
+        self._set_checkmark(False)
+        self._set_status("Download cancelled", COLORS["text_secondary"])
+        self._set_file_info("Ready to retry or choose another stream", COLORS["text_muted"])
+
     def _finish_download(self, out_path: str, is_folder: bool, summary: str, msg: str, dialog_kind: str = "success"):
         self.is_downloading = False
         self.is_completed = True
+        self.cancel_btn.place_forget()
+        self.open_folder_btn.place(x=(self.WINDOW_W - 48) - 106, y=35)
         self.download_btn.set_disabled(True)
         self.download_btn.set_text("Downloaded")
         self.format_toggle.set_disabled(True)
@@ -690,8 +731,9 @@ class JustConvertApp:
         self._ui(lambda: self._set_file_info(fname, COLORS["text_muted"]))
         download_and_convert(
             yt, v_itag, a_itag, out_path,
-            on_progress=lambda p, txt: self._ui(lambda: (self.progress_bar.set_progress(p), self._set_status(f"{prefix}{txt}", COLORS["text"]))),
-            on_status=lambda p, txt: self._ui(lambda: (self.progress_bar.set_progress(p), self._set_status(f"{prefix}{txt}", COLORS["text"]))),
+            on_progress=lambda p, txt: self._ui(lambda: (self.progress_bar.set_progress(p), self._set_status(f"{prefix}{txt}", COLORS["text"]))) if not self._cancel_event.is_set() else None,
+            on_status=lambda p, txt: self._ui(lambda: (self.progress_bar.set_progress(p), self._set_status(f"{prefix}{txt}", COLORS["text"]))) if not self._cancel_event.is_set() else None,
+            cancel_event=self._cancel_event,
         )
 
     def _download_single_bg(self, yt, ft: int, vidtag, audtag, out_path: str):
@@ -699,6 +741,8 @@ class JustConvertApp:
             self._run_item(yt, int(vidtag) if (ft == 0 and vidtag) else 0, int(audtag or 0), out_path)
             size = f" ({format_file_size(os.path.getsize(out_path))})" if os.path.exists(out_path) else ""
             self._ui(lambda: self._finish_download(out_path, False, f"{os.path.basename(out_path)}{size}", "Your download has been finished!"))
+        except DownloadCancelled:
+            self._ui(self._on_download_cancelled)
         except Exception as e:
             err = str(e)
             self._ui(lambda: self._fail_download("Download failed", "Download Failed", err))
@@ -709,8 +753,12 @@ class JustConvertApp:
         failed: list[tuple[int, str, str]] = []
 
         def process_one(label: str, counter: str, v_url: str):
+            if self._cancel_event.is_set():
+                raise DownloadCancelled()
             self._ui(lambda: (self._set_pl_counter(counter), self._set_status(f"{label}Fetching video...", COLORS["text"]), self.progress_bar.set_progress(0)))
             pl_vid = fetch_youtube(v_url)
+            if self._cancel_event.is_set():
+                raise DownloadCancelled()
             best_aud = pick_best_stream(pl_vid, "audio", prefer_mp4=True)
             if not best_aud:
                 raise ValueError("No audio stream found")
@@ -720,29 +768,33 @@ class JustConvertApp:
 
         try:
             for idx, v_url in enumerate(urls, start=1):
-                if self.app_closed:
-                    return
+                if self.app_closed or self._cancel_event.is_set():
+                    raise DownloadCancelled()
                 try:
                     process_one(f"[{idx}/{total}] ", f"Downloading {idx} / {total}", v_url)
                     done += 1
+                except DownloadCancelled:
+                    raise
                 except Exception as item_err:
                     failed.append((idx, v_url, str(item_err)))
-                if idx < total:
+                if idx < total and not self._cancel_event.is_set():
                     time.sleep(0.4)
 
             # Automatic second retry pass for any items that hit transient errors
             still_failed: list[tuple[int, str]] = []
-            if failed and not self.app_closed:
+            if failed and not self.app_closed and not self._cancel_event.is_set():
                 time.sleep(2.0)
                 for r_idx, (orig_idx, v_url, _prev_err) in enumerate(failed, start=1):
-                    if self.app_closed:
-                        return
+                    if self.app_closed or self._cancel_event.is_set():
+                        raise DownloadCancelled()
                     try:
                         process_one(f"[Retry {r_idx}/{len(failed)}] ", f"Retrying {r_idx} / {len(failed)}", v_url)
                         done += 1
+                    except DownloadCancelled:
+                        raise
                     except Exception as retry_err:
                         still_failed.append((orig_idx, str(retry_err)))
-                    if r_idx < len(failed):
+                    if r_idx < len(failed) and not self._cancel_event.is_set():
                         time.sleep(0.8)
 
             summary = f"{done}/{total} files saved in {os.path.basename(folder) or folder}"
@@ -754,6 +806,8 @@ class JustConvertApp:
                 self._ui(lambda: self._finish_download(folder, True, summary, msg, dialog_kind="warning"))
             else:
                 self._ui(lambda: self._finish_download(folder, True, summary, f"All {done} playlist files have been downloaded!"))
+        except DownloadCancelled:
+            self._ui(self._on_download_cancelled)
         except Exception as e:
             err = str(e)
             self._ui(lambda: self._fail_download("Playlist download failed", "Playlist Download Failed", err))

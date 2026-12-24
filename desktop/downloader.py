@@ -14,6 +14,15 @@ CLIENTS = (None, "ANDROID_VR", "IOS", "TV", "MWEB", "WEB")
 _RETRY_HINTS = ("403", "429", "500", "502", "503", "504", "timeout", "timed out", "reset", "incomplete", "urlopen", "disconnected", "ssl")
 
 
+class DownloadCancelled(Exception):
+    """Raised when the user cancels an in-progress download or conversion."""
+
+
+def _check_cancel(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelled("Download cancelled by user.")
+
+
 def is_playlist(url: str) -> bool:
     return "playlist?" in url or "/playlist" in url
 
@@ -210,13 +219,16 @@ def _is_retryable(err: Exception) -> bool:
     return any(h in msg for h in _RETRY_HINTS)
 
 
-def _download_with_fallback(yt: YouTube, itag: int, kind: str, prefix: str, on_prog) -> str:
+def _download_with_fallback(yt: YouTube, itag: int, kind: str, prefix: str, on_prog, cancel_event=None) -> str:
+    _check_cancel(cancel_event)
     stream = yt.streams.get_by_itag(itag)
     if not stream:
         raise ValueError(f"Selected {kind} stream is no longer available.")
     target_res = getattr(stream, "resolution", None)
     try:
         return _download_temp(stream, prefix)
+    except DownloadCancelled:
+        raise
     except Exception as e:
         if not _is_retryable(e):
             raise
@@ -224,28 +236,60 @@ def _download_with_fallback(yt: YouTube, itag: int, kind: str, prefix: str, on_p
 
     url = getattr(yt, "watch_url", None) or f"https://www.youtube.com/watch?v={yt.video_id}"
     for client in CLIENTS[1:]:
+        _check_cancel(cancel_event)
         time.sleep(0.6)
+        _check_cancel(cancel_event)
         try:
             alt = YouTube(url, client=client, on_progress_callback=on_prog)
             s = alt.streams.get_by_itag(itag) or pick_best_stream(alt, kind, target_res=target_res, prefer_mp4=True)
             if s:
                 return _download_temp(s, prefix)
+        except DownloadCancelled:
+            raise
         except Exception as retry_err:
             last_err = retry_err
     raise last_err
 
 
-def _run_ffmpeg(cmd: list[str], err_msg: str, temp_files: list[str], fallback_cmd: list[str] | None = None):
+def _exec_ffmpeg_cancellable(cmd: list[str], cancel_event=None) -> int:
+    _check_cancel(cancel_event)
+    proc = subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        if subprocess.run(cmd, creationflags=CREATE_NO_WINDOW, capture_output=True).returncode != 0:
-            if not fallback_cmd or subprocess.run(fallback_cmd, creationflags=CREATE_NO_WINDOW, capture_output=True).returncode != 0:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise DownloadCancelled("Download cancelled by user.")
+            time.sleep(0.1)
+        return proc.returncode
+    except DownloadCancelled:
+        raise
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+
+
+def _run_ffmpeg(cmd: list[str], err_msg: str, temp_files: list[str], output_path: str, fallback_cmd: list[str] | None = None, cancel_event=None):
+    try:
+        if _exec_ffmpeg_cancellable(cmd, cancel_event) != 0:
+            if not fallback_cmd or _exec_ffmpeg_cancellable(fallback_cmd, cancel_event) != 0:
                 raise RuntimeError(err_msg)
+    except DownloadCancelled:
+        _remove_files([output_path])
+        raise
     finally:
         _remove_files(temp_files)
 
 
-def download_and_convert(yt: YouTube, vid_itag: int, aud_itag: int, output_path: str, on_progress, on_status):
+def download_and_convert(yt: YouTube, vid_itag: int, aud_itag: int, output_path: str, on_progress, on_status, cancel_event=None):
     """Download selected stream(s) and merge/convert with bundled ffmpeg.exe."""
+    _check_cancel(cancel_event)
     ffmpeg = resource_path("ffmpeg.exe")
     if os.path.exists(output_path):
         os.remove(output_path)
@@ -253,6 +297,7 @@ def download_and_convert(yt: YouTube, vid_itag: int, aud_itag: int, output_path:
     phase = [0.0, 1.0, "Downloading"]
 
     def prog_cb(stream, _chunk, remaining):
+        _check_cancel(cancel_event)
         total = stream.filesize or 1
         pct = phase[0] + (max(0, total - remaining) / total) * 100.0 * phase[1]
         on_progress(pct, f"{phase[2]}  •  {int(min(99, pct))}%")
@@ -264,27 +309,30 @@ def download_and_convert(yt: YouTube, vid_itag: int, aud_itag: int, output_path:
             raise ValueError("Selected video or audio stream is no longer available.")
         phase[:] = [0.0, 0.65, "Downloading video"]
         on_status(0, "Downloading video  •  0%")
-        v_path = _download_with_fallback(yt, vid_itag, "video", "vid", prog_cb)
+        v_path = _download_with_fallback(yt, vid_itag, "video", "vid", prog_cb, cancel_event)
 
+        _check_cancel(cancel_event)
         phase[:] = [65.0, 0.23, "Downloading audio"]
         on_status(65, "Downloading audio  •  65%")
         try:
-            a_path = _download_with_fallback(yt, aud_itag, "audio", "aud", prog_cb)
+            a_path = _download_with_fallback(yt, aud_itag, "audio", "aud", prog_cb, cancel_event)
         except Exception:
             _remove_files([v_path])
             raise
 
+        _check_cancel(cancel_event)
         on_status(92, "Combining video & audio...")
         copy_cmd = [ffmpeg, "-y", "-i", v_path, "-i", a_path, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", "-strict", "experimental", output_path]
         reenc_cmd = [ffmpeg, "-y", "-i", v_path, "-i", a_path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart", output_path]
-        _run_ffmpeg(copy_cmd, "FFmpeg failed while merging video and audio.", [v_path, a_path], fallback_cmd=reenc_cmd)
+        _run_ffmpeg(copy_cmd, "FFmpeg failed while merging video and audio.", [v_path, a_path], output_path, fallback_cmd=reenc_cmd, cancel_event=cancel_event)
     else:
         if not yt.streams.get_by_itag(aud_itag):
             raise ValueError("Selected audio stream is no longer available.")
         phase[:] = [0.0, 0.75, "Downloading audio"]
         on_status(0, "Downloading audio  •  0%")
-        raw = _download_with_fallback(yt, aud_itag, "audio", "raw_aud", prog_cb)
+        raw = _download_with_fallback(yt, aud_itag, "audio", "raw_aud", prog_cb, cancel_event)
 
+        _check_cancel(cancel_event)
         on_status(86, "Converting audio to MP3...")
         cmd = [ffmpeg, "-y", "-i", raw, "-vn", "-c:a", "libmp3lame", "-b:a", "320k", output_path]
-        _run_ffmpeg(cmd, "FFmpeg failed while converting audio to MP3.", [raw])
+        _run_ffmpeg(cmd, "FFmpeg failed while converting audio to MP3.", [raw], output_path, cancel_event=cancel_event)

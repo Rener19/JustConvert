@@ -314,10 +314,19 @@ class StyledButton(_CanvasControl):
     def _redraw(self):
         self.delete("all")
         is_grad = self._variant == "gradient"
+        is_danger = self._variant == "danger"
         if is_grad and not self._disabled:
             grad = (COLORS["grad_hover_start"], COLORS["grad_hover_end"]) if self._hovered else (COLORS["grad_start"], COLORS["grad_end"])
             draw_box(self, 1, 1, self._cw - 2, self._ch - 2, self._r, grad=grad)
             fg = "#FFFFFF"
+        elif is_danger:
+            if self._disabled:
+                fill, border, fg = "#24161A", "#3A2228", "#8A555B"
+            elif self._hovered:
+                fill, border, fg = "#4E1F27", COLORS["error"], "#FFFFFF"
+            else:
+                fill, border, fg = "#33161B", "#7F303A", COLORS["error"]
+            draw_box(self, 1, 1, self._cw - 2, self._ch - 2, self._r, fill=fill, border=border)
         else:
             if self._disabled:
                 fill, border, fg = ("#1E2631" if is_grad else COLORS["surface_dark"]), ("#2C3746" if is_grad else "#242D39"), COLORS["text_disabled"]
@@ -326,7 +335,7 @@ class StyledButton(_CanvasControl):
             else:
                 fill, border, fg = COLORS["surface"], COLORS["border_strong"], COLORS["text"]
             draw_box(self, 1, 1, self._cw - 2, self._ch - 2, self._r, fill=fill, border=border)
-        self.create_text(self._cw / 2, self._ch / 2, text=self._text, fill=fg, font=(FONT_FAMILY, 9, "bold" if is_grad else "normal"))
+        self.create_text(self._cw / 2, self._ch / 2, text=self._text, fill=fg, font=(FONT_FAMILY, 9, "bold" if (is_grad or is_danger) else "normal"))
 
 
 class SegmentedControl(_CanvasControl):
