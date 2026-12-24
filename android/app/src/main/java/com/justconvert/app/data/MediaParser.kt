@@ -107,13 +107,24 @@ object MediaParser {
                         }
                     }
                     if (itemUrl.isBlank()) continue
+                    val entryThumb = pickThumbnail(item) ?: id.takeIf { it.isNotBlank() }?.let {
+                        "https://i.ytimg.com/vi/$it/mqdefault.jpg"
+                    }
                     if (firstThumb == null) {
                         firstThumb = pickThumbnail(item) ?: id.takeIf { it.isNotBlank() }?.let {
                             "https://i.ytimg.com/vi/$it/hqdefault.jpg"
                         }
                     }
                     val dur = item.optLong("duration", -1L).takeIf { it > 0L }
-                    entries.add(PlaylistEntry(id = id.ifBlank { "item_$i" }, title = title, url = itemUrl, durationSeconds = dur))
+                    entries.add(
+                        PlaylistEntry(
+                            id = id.ifBlank { "item_$i" },
+                            title = title,
+                            url = itemUrl,
+                            durationSeconds = dur,
+                            thumbnailUrl = entryThumb,
+                        )
+                    )
                 }
             }
 

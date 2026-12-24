@@ -190,6 +190,8 @@ private fun JustConvertRoot(
                 onFormatChange = viewModel::onFormatSelected,
                 onVideoStreamSelect = viewModel::onVideoStreamSelected,
                 onAudioStreamSelect = viewModel::onAudioStreamSelected,
+                onTogglePlaylistEntry = viewModel::togglePlaylistEntry,
+                onSetAllPlaylistSelected = viewModel::setAllPlaylistEntriesSelected,
                 onFetchClick = viewModel::fetchMedia,
                 onDownloadClick = triggerDownload,
                 onCancelDownload = { viewModel.cancelDownload(context) },

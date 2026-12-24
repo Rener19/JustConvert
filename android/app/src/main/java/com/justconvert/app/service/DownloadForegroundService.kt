@@ -183,6 +183,7 @@ class DownloadForegroundService : Service() {
                 val record = engine.downloadSingleToDevice(
                     url = req.mediaInfo.sourceUrl,
                     title = req.mediaInfo.title,
+                    artist = req.mediaInfo.uploader,
                     format = req.format,
                     videoFormatId = req.videoFormatId,
                     audioFormatId = req.audioFormatId,
@@ -259,6 +260,7 @@ class DownloadForegroundService : Service() {
                     return engine.downloadSingleToDevice(
                         url = entry.url,
                         title = entry.title,
+                        artist = req.mediaInfo.uploader,
                         format = req.format,
                         videoFormatId = null,
                         audioFormatId = null,

@@ -62,6 +62,7 @@ data class PlaylistEntry(
     val title: String,
     val url: String,
     val durationSeconds: Long?,
+    val thumbnailUrl: String? = null,
 )
 
 @Immutable

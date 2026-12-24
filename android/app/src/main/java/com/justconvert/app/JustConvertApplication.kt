@@ -5,13 +5,13 @@ import android.content.Context
 import android.util.Log
 import com.justconvert.app.data.DownloadHistoryStore
 import com.justconvert.app.data.JustConvertEngine
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
 
 class JustConvertApplication : Application() {
 
@@ -30,12 +30,22 @@ class JustConvertApplication : Application() {
         engine = JustConvertEngine(this, engineReady, initialUpdateReady)
 
         appScope.launch {
+            // Reclaim ~85 MB of legacy FFmpeg user data if upgrading from an earlier build
+            runCatching {
+                val legacyFfmpeg = File(noBackupFilesDir, "youtubedl-android/packages/ffmpeg")
+                if (legacyFfmpeg.exists()) {
+                    legacyFfmpeg.deleteRecursively()
+                }
+            }
+
             val result = runCatching {
                 YoutubeDL.getInstance().init(this@JustConvertApplication)
-                FFmpeg.getInstance().init(this@JustConvertApplication)
             }
             result.onFailure { err ->
-                Log.e("JustConvertApp", "Failed to initialize yt-dlp/ffmpeg", err)
+                Log.e("JustConvertApp", "Failed to initialize yt-dlp", err)
+            }
+            if (result.isSuccess) {
+                pruneUnusedPythonRuntimeArtifacts()
             }
             engineReady.complete(result)
 
@@ -43,6 +53,19 @@ class JustConvertApplication : Application() {
                 runAutoUpdateIfDue()
             }
             initialUpdateReady.complete(Unit)
+        }
+    }
+
+    private fun pruneUnusedPythonRuntimeArtifacts() {
+        // Remove static C linker archive (~6 MB) and unused desktop Python stdlib dirs unpacked by youtubedl-android
+        val pyRoot = File(noBackupFilesDir, "youtubedl-android/packages/python/usr/lib")
+        if (!pyRoot.exists()) return
+        listOf(
+            File(pyRoot, "quickjs"),
+            File(pyRoot, "python3.12/lib2to3"),
+            File(pyRoot, "python3.12/pydoc_data"),
+        ).forEach { target ->
+            runCatching { if (target.exists()) target.deleteRecursively() }
         }
     }
 

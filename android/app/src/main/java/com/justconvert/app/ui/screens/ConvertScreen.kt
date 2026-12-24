@@ -8,19 +8,31 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
+import coil.compose.AsyncImage
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Cancel
@@ -81,6 +93,8 @@ fun ConvertScreen(
     onFormatChange: (MediaFormat) -> Unit,
     onVideoStreamSelect: (String) -> Unit,
     onAudioStreamSelect: (String) -> Unit,
+    onTogglePlaylistEntry: (String) -> Unit,
+    onSetAllPlaylistSelected: (Boolean) -> Unit,
     onFetchClick: () -> Unit,
     onDownloadClick: () -> Unit,
     onCancelDownload: () -> Unit,
@@ -204,8 +218,18 @@ fun ConvertScreen(
                         )
                     }
 
+                    val downloadLabel = when {
+                        isDownloading -> "Converting..."
+                        uiState.mediaInfo.isPlaylist -> {
+                            val n = uiState.selectedPlaylistCount
+                            if (n == 0) "Select videos"
+                            else "Download $n ${uiState.selectedFormat.label}${if (n == 1) "" else "s"}"
+                        }
+                        else -> "Download ${uiState.selectedFormat.label}"
+                    }
+
                     BrandGradientButton(
-                        text = if (isDownloading) "Converting..." else "Download ${uiState.selectedFormat.label}",
+                        text = downloadLabel,
                         onClick = onDownloadClick,
                         enabled = uiState.canDownload && !isDownloading,
                         loading = isDownloading,
@@ -269,18 +293,128 @@ fun ConvertScreen(
                         MediaPreviewCard(mediaInfo = info)
 
                         if (info.isPlaylist) {
+                            val totalCount = info.playlistEntries.size
+                            val selectedCount = uiState.selectedPlaylistCount
+                            val allSelected = selectedCount == totalCount && totalCount > 0
+
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = JustConvertColors.SurfaceDark,
+                                shape = RoundedCornerShape(16.dp),
+                                color = JustConvertColors.Surface,
                                 border = BorderStroke(1.dp, JustConvertColors.Border),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text(
-                                    text = "Playlist mode (${uiState.selectedFormat.label}) automatically downloads the highest available quality with retry protection.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = JustConvertColors.TextSecondary,
-                                    modifier = Modifier.padding(14.dp),
-                                )
+                                Column {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "$selectedCount of $totalCount selected (${uiState.selectedFormat.label})",
+                                            style = MaterialTheme.typography.labelLarge.merge(TabularNumeralStyle),
+                                            color = JustConvertColors.TextPrimary,
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onSetAllPlaylistSelected(!allSelected)
+                                            },
+                                            enabled = !isDownloading,
+                                        ) {
+                                            Text(
+                                                text = if (allSelected) "Deselect all" else "Select all",
+                                                color = if (isDownloading) JustConvertColors.TextMuted else JustConvertColors.Teal,
+                                            )
+                                        }
+                                    }
+
+                                    HorizontalDivider(color = JustConvertColors.Border)
+
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 320.dp)
+                                            .verticalScroll(rememberScrollState()),
+                                    ) {
+                                        info.playlistEntries.forEachIndexed { idx, entry ->
+                                            val isChecked = entry.id in uiState.selectedPlaylistIds
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable(enabled = !isDownloading) {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onTogglePlaylistEntry(entry.id)
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                Checkbox(
+                                                    checked = isChecked,
+                                                    onCheckedChange = if (isDownloading) null else { _ ->
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onTogglePlaylistEntry(entry.id)
+                                                    },
+                                                    enabled = !isDownloading,
+                                                    colors = CheckboxDefaults.colors(
+                                                        checkedColor = JustConvertColors.Teal,
+                                                        uncheckedColor = JustConvertColors.BorderStrong,
+                                                        checkmarkColor = Color.White,
+                                                        disabledCheckedColor = JustConvertColors.Teal.copy(alpha = 0.45f),
+                                                        disabledUncheckedColor = JustConvertColors.Border,
+                                                    ),
+                                                )
+
+                                                if (!entry.thumbnailUrl.isNullOrBlank()) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .width(60.dp)
+                                                            .height(34.dp)
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(JustConvertColors.SurfaceActive),
+                                                    ) {
+                                                        AsyncImage(
+                                                            model = entry.thumbnailUrl,
+                                                            contentDescription = null,
+                                                            contentScale = ContentScale.Crop,
+                                                            alpha = if (isChecked) 1f else 0.4f,
+                                                            modifier = Modifier.fillMaxSize(),
+                                                        )
+                                                    }
+                                                }
+
+                                                Column(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .padding(end = 8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                ) {
+                                                    Text(
+                                                        text = entry.title,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = if (isChecked) JustConvertColors.TextPrimary else JustConvertColors.TextMuted,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    val dur = MediaParser.formatDuration(entry.durationSeconds)
+                                                    Text(
+                                                        text = if (dur.isNotBlank()) "#${idx + 1}  •  $dur" else "#${idx + 1}",
+                                                        style = MaterialTheme.typography.labelMedium.merge(TabularNumeralStyle),
+                                                        color = JustConvertColors.TextMuted,
+                                                    )
+                                                }
+                                            }
+                                            if (idx < totalCount - 1) {
+                                                HorizontalDivider(
+                                                    color = JustConvertColors.Border.copy(alpha = 0.6f),
+                                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             if (uiState.selectedFormat == MediaFormat.MP4) {

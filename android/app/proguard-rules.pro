@@ -5,3 +5,6 @@
 -dontwarn com.fasterxml.jackson.**
 -keep class org.apache.commons.** { *; }
 -dontwarn org.apache.commons.**
+-dontwarn javax.sound.**
+-keep class de.sciss.jump3r.mp3.** { *; }
+-keep class de.sciss.jump3r.mpg.** { *; }

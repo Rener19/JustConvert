@@ -1,9 +1,15 @@
 import ctypes
+import io
 import math
 import struct
 import sys
 import zlib
 from tkinter import Canvas, PhotoImage, Tk, Toplevel
+
+try:
+    from PIL import Image, ImageDraw, ImageOps
+except Exception:
+    Image = ImageDraw = ImageOps = None
 
 COLORS = {
     "bg": "#12171E",
@@ -556,6 +562,190 @@ class DarkDropdown(_CanvasControl):
         draw_box(self, 1, 1, self._cw - 2, self._ch - 2, 7, fill=fill, border=border)
         self.create_text(11, self._ch / 2, text=truncate_text(self._selected or self._placeholder, max(10, int((self._cw - 32) / 6.5))), anchor="w", fill=fg, font=(FONT_FAMILY, 9))
         self.create_text(self._cw - 13, self._ch / 2, text="▴" if is_open else "▾", fill=arr, font=(FONT_FAMILY, 9))
+
+
+class PlaylistChecklist(Canvas):
+    """Scrollable dark checklist for selecting/deselecting playlist videos."""
+
+    HEADER_H = 30
+    ROW_H = 30
+
+    def __init__(self, parent, width: int, height: int, on_change=None, bg=COLORS["surface_dark"]):
+        super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
+        self._cw, self._ch = width, height
+        self._on_change = on_change
+        self._items: list[dict] = []
+        self._checked: list[bool] = []
+        self._scroll_offset = 0
+        self._hover_row = -1
+        self._hover_toggle = False
+        self._disabled = False
+        self._list_top = self.HEADER_H + 4
+        self._vis_rows = max(1, (height - self._list_top - 6) // self.ROW_H)
+
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self.bind("<MouseWheel>", self._on_wheel)
+        self._redraw()
+
+    def set_items(self, items: list[dict]):
+        self._items = list(items)
+        self._checked = [True] * len(self._items)
+        self._scroll_offset = 0
+        self._hover_row = -1
+        self._hover_toggle = False
+        self._redraw()
+        self._notify()
+
+    def set_disabled(self, disabled: bool):
+        self._disabled = disabled
+        self.configure(cursor="arrow" if disabled else "hand2")
+        self._redraw()
+
+    def get_selected_items(self) -> list[dict]:
+        return [it for it, chk in zip(self._items, self._checked) if chk]
+
+    def selected_count(self) -> int:
+        return sum(1 for c in self._checked if c)
+
+    def _notify(self):
+        if self._on_change:
+            self._on_change(self.selected_count(), len(self._items))
+
+    def _row_at(self, y: int) -> int:
+        if y < self._list_top:
+            return -1
+        r = (y - self._list_top) // self.ROW_H
+        return r if 0 <= r < self._vis_rows and (self._scroll_offset + r) < len(self._items) else -1
+
+    def _in_toggle_all(self, x: int, y: int) -> bool:
+        return 4 <= y <= self.HEADER_H and x >= self._cw - 98
+
+    def _on_motion(self, e):
+        if self._disabled:
+            return
+        hov_t = self._in_toggle_all(e.x, e.y)
+        hov_r = -1 if hov_t else self._row_at(e.y)
+        if hov_t != self._hover_toggle or hov_r != self._hover_row:
+            self._hover_toggle, self._hover_row = hov_t, hov_r
+            self.configure(cursor="hand2" if (hov_t or hov_r >= 0) else "arrow")
+            self._redraw()
+
+    def _on_leave(self, _e):
+        if self._hover_toggle or self._hover_row != -1:
+            self._hover_toggle, self._hover_row = False, -1
+            self._redraw()
+
+    def _on_click(self, e):
+        if self._disabled or not self._items:
+            return
+        if self._in_toggle_all(e.x, e.y):
+            all_on = self.selected_count() == len(self._items)
+            self._checked = [not all_on] * len(self._items)
+            self._redraw()
+            self._notify()
+            return
+        r = self._row_at(e.y)
+        if r >= 0:
+            idx = self._scroll_offset + r
+            if 0 <= idx < len(self._checked):
+                self._checked[idx] = not self._checked[idx]
+                self._redraw()
+                self._notify()
+
+    def _on_wheel(self, e):
+        n = len(self._items)
+        if n > self._vis_rows:
+            max_sc = n - self._vis_rows
+            off = max(0, min(max_sc, self._scroll_offset + (-1 if e.delta > 0 else 1)))
+            if off != self._scroll_offset:
+                self._scroll_offset = off
+                self._redraw()
+
+    def _redraw(self):
+        self.delete("all")
+        draw_box(self, 0, 0, self._cw, self._ch, 9, fill=COLORS["surface_dark"], border=COLORS["border"])
+
+        total = len(self._items)
+        sel = self.selected_count()
+        self.create_text(
+            12, self.HEADER_H / 2,
+            text=f"Videos to download  •  {sel} of {total} selected",
+            anchor="w",
+            fill=COLORS["text"] if not self._disabled else COLORS["text_muted"],
+            font=(FONT_FAMILY, 8, "bold"),
+        )
+        all_on = total > 0 and sel == total
+        toggle_lbl = "Deselect all" if all_on else "Select all"
+        toggle_col = COLORS["text_disabled"] if self._disabled else ("#25A3D8" if self._hover_toggle else COLORS["border_focus"])
+        self.create_text(self._cw - 12, self.HEADER_H / 2, text=toggle_lbl, anchor="e", fill=toggle_col, font=(FONT_FAMILY, 8, "bold"))
+        self.create_line(1, self.HEADER_H, self._cw - 1, self.HEADER_H, fill=COLORS["divider"], width=1)
+
+        has_scroll = total > self._vis_rows
+        rpad = 18 if has_scroll else 10
+        max_sc = max(1, total - self._vis_rows)
+
+        for row in range(self._vis_rows):
+            idx = self._scroll_offset + row
+            if idx >= total:
+                break
+            item = self._items[idx]
+            checked = self._checked[idx]
+            y1 = self._list_top + row * self.ROW_H
+            mid = y1 + self.ROW_H / 2
+
+            if row == self._hover_row and not self._disabled:
+                draw_box(self, 6, y1 + 1, self._cw - rpad - 6, self.ROW_H - 2, 6, fill=COLORS["surface_hover"])
+
+            # Checkbox (16x16 rounded)
+            cb_x, cb_y = 12, int(mid - 8)
+            if checked:
+                cb_fill = COLORS["border_focus"] if not self._disabled else "#1B465B"
+                draw_box(self, cb_x, cb_y, 16, 16, 4, fill=cb_fill)
+                self.create_text(cb_x + 8, mid, text="✓", fill="#FFFFFF" if not self._disabled else COLORS["text_muted"], font=(FONT_FAMILY, 8, "bold"))
+            else:
+                draw_box(self, cb_x, cb_y, 16, 16, 4, fill=COLORS["surface_active"], border=COLORS["border_strong"] if not self._disabled else COLORS["border"])
+
+            # Index + Title + Duration
+            num_txt = f"{idx + 1}."
+            self.create_text(35, mid, text=num_txt, anchor="w", fill=COLORS["text_muted"], font=(FONT_FAMILY, 8))
+            dur = item.get("duration_str", "")
+            dur_w = 44 if dur else 0
+            title_avail = self._cw - rpad - 58 - dur_w
+            title_txt = truncate_text(item.get("title", f"Video {idx + 1}"), max(14, int(title_avail / 6.2)))
+            t_col = (COLORS["text"] if checked else COLORS["text_muted"]) if not self._disabled else COLORS["text_muted"]
+            self.create_text(56, mid, text=title_txt, anchor="w", fill=t_col, font=(FONT_FAMILY, 9))
+            if dur:
+                self.create_text(self._cw - rpad - 4, mid, text=dur, anchor="e", fill=COLORS["text_muted"], font=(FONT_FAMILY, 8))
+
+        if has_scroll:
+            track_top = self._list_top + 2
+            track_h = self._ch - track_top - 8
+            th = max(24, int(track_h * (self._vis_rows / total)))
+            ty = track_top + int((track_h - th) * (self._scroll_offset / max_sc))
+            draw_box(self, self._cw - 9, track_top, 4, track_h, 2, fill="#1E2733")
+            draw_box(self, self._cw - 9, ty, 4, th, 2, fill="#3D4E63")
+
+
+def make_thumbnail_photo(image_bytes: bytes | None, w: int, h: int, radius: int = 8) -> PhotoImage | None:
+    """Decode JPEG/WebP/PNG bytes via Pillow into a rounded 16:9 anti-aliased PhotoImage."""
+    if not image_bytes or Image is None:
+        return None
+    try:
+        src = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+        fitted = ImageOps.fit(src, (w, h), method=Image.Resampling.LANCZOS)
+        # 2x supersampled rounded-rectangle alpha mask for crisp corners
+        mask = Image.new("L", (w * 2, h * 2), 0)
+        draw = ImageDraw.Draw(mask)
+        draw.rounded_rectangle((0, 0, w * 2 - 1, h * 2 - 1), radius=radius * 2, fill=255)
+        mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+        fitted.putalpha(mask)
+        buf = io.BytesIO()
+        fitted.save(buf, format="PNG")
+        return PhotoImage(data=buf.getvalue())
+    except Exception:
+        return None
 
 
 class GradientProgressBar(Canvas):

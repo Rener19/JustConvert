@@ -26,7 +26,6 @@ class JustConvertEngine(
         readyGate.await().getOrElse { err ->
             throw IllegalStateException("Media engine failed to initialize: ${err.message}", err)
         }
-        // Wait briefly for the first-launch yt-dlp auto-update so fresh installs don't run stale bundled yt-dlp
         withTimeoutOrNull(25_000L) {
             initialUpdateGate.await()
         }
@@ -68,6 +67,7 @@ class JustConvertEngine(
     suspend fun downloadSingleToDevice(
         url: String,
         title: String,
+        artist: String? = null,
         format: MediaFormat,
         videoFormatId: String?,
         audioFormatId: String?,
@@ -78,10 +78,11 @@ class JustConvertEngine(
     ): DownloadRecord = withContext(Dispatchers.IO) {
         awaitReady()
 
-        // Try default yt-dlp strategy first, then fallback player clients on 403 / transient errors
+        // Try default yt-dlp strategy first, then fallback player clients on 403 / muxer incompatibility
         val attempts: List<Pair<String?, Boolean>> = listOf(
-            null to true, // default client with exact selected format IDs
-            "android_vr,web" to false, // fallback client with height-matched selector
+            null to true, // default client with user-selected format IDs
+            null to false, // default client with universally MP4/M4A-compatible selectors
+            "android_vr,web" to false, // fallback client
             "tv,mweb" to false, // secondary fallback client
         )
 
@@ -90,11 +91,16 @@ class JustConvertEngine(
 
         for ((attemptIdx, strategy) in attempts.withIndex()) {
             val (playerClient, useExactIds) = strategy
+            // Skip duplicate default-client attempt if no exact IDs were supplied
+            if (attemptIdx == 1 && videoFormatId.isNullOrBlank() && audioFormatId.isNullOrBlank()) {
+                continue
+            }
             val attemptProcId = if (attemptIdx == 0) processId else "${processId}_r$attemptIdx"
             try {
                 return@withContext executeDownloadAttempt(
                     url = url,
                     title = title,
+                    artist = artist,
                     format = format,
                     videoFormatId = if (useExactIds) videoFormatId else null,
                     audioFormatId = if (useExactIds) audioFormatId else null,
@@ -121,7 +127,7 @@ class JustConvertEngine(
                         YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
                     }
                 } else if (attemptIdx + 1 < attempts.size) {
-                    onProgress(2f, "Retrying with alternate stream...")
+                    onProgress(2f, "Retrying with compatible stream...")
                 }
             }
         }
@@ -132,9 +138,10 @@ class JustConvertEngine(
         )
     }
 
-    private fun executeDownloadAttempt(
+    private suspend fun executeDownloadAttempt(
         url: String,
         title: String,
+        artist: String?,
         format: MediaFormat,
         videoFormatId: String?,
         audioFormatId: String?,
@@ -147,8 +154,7 @@ class JustConvertEngine(
         val workDir = File(context.cacheDir, "jc_work_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}")
             .apply { mkdirs() }
         try {
-            val baseName = fileName.removeSuffix(format.extension)
-            val template = File(workDir, "$baseName.%(ext)s").absolutePath
+            val template = File(workDir, "track_%(format_id)s.%(ext)s").absolutePath
 
             val req = YoutubeDLRequest(url).apply {
                 applyCommonOptions(playerClient = playerClient)
@@ -160,66 +166,120 @@ class JustConvertEngine(
 
                 when (format) {
                     MediaFormat.MP4 -> {
-                        val selector = when {
-                            !videoFormatId.isNullOrBlank() && !audioFormatId.isNullOrBlank() ->
-                                "$videoFormatId+$audioFormatId/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                        // Comma selector downloads separate video & audio files without requiring FFmpeg
+                        val vidSel = when {
+                            !videoFormatId.isNullOrBlank() -> videoFormatId
                             targetVideoHeight != null && targetVideoHeight > 0 ->
-                                "bestvideo[height<=$targetVideoHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$targetVideoHeight]+bestaudio/bestvideo+bestaudio/best"
-                            else ->
-                                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                                "bestvideo[height<=$targetVideoHeight][ext=mp4]/bestvideo[height<=$targetVideoHeight]/bestvideo[ext=mp4]/bestvideo"
+                            else -> "bestvideo[ext=mp4][vcodec^=avc1]/bestvideo[ext=mp4]/bestvideo"
                         }
-                        addOption("-f", selector)
-                        addOption("--merge-output-format", "mp4")
+                        val audSel = when {
+                            !audioFormatId.isNullOrBlank() -> audioFormatId
+                            else -> "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio"
+                        }
+                        addOption("-f", "$vidSel,$audSel/best[ext=mp4]/best")
                     }
 
                     MediaFormat.MP3 -> {
-                        val selector = if (!audioFormatId.isNullOrBlank()) {
-                            "$audioFormatId/bestaudio/best"
+                        val audSel = if (!audioFormatId.isNullOrBlank()) {
+                            "$audioFormatId/bestaudio[ext=m4a]/bestaudio/best"
                         } else {
-                            "bestaudio/best"
+                            "bestaudio[ext=m4a]/bestaudio/best"
                         }
-                        addOption("-f", selector)
-                        addOption("-x")
-                        addOption("--audio-format", "mp3")
-                        addOption("--audio-quality", "320K")
+                        addOption("-f", audSel)
                     }
                 }
             }
 
             var lastEmitMs = 0L
+            var trackIndex = 0
             YoutubeDL.getInstance().execute(req, processId) { progress, _, line ->
                 val now = System.currentTimeMillis()
-                val lower = line.orEmpty().lowercase()
-                val isPostProcess = "[merger]" in lower || "[extractaudio]" in lower || "[ffmpeg]" in lower
-                if (isPostProcess) {
-                    val phase = if (format == MediaFormat.MP4) "Merging video & audio..." else "Converting to 320 kbps MP3..."
-                    onProgress(94f, phase)
-                    lastEmitMs = now
-                } else if (progress >= 0f && (now - lastEmitMs >= 140L || progress >= 99f)) {
-                    val scaled = (progress * 0.90f).coerceIn(0f, 90f)
-                    val phase = if (format == MediaFormat.MP4) "Downloading media" else "Downloading audio"
+                val text = line.orEmpty()
+                if (text.contains("[download] Destination:", ignoreCase = true)) {
+                    trackIndex++
+                }
+                if (progress >= 0f && (now - lastEmitMs >= 140L || progress >= 99f)) {
+                    val scaled = when (format) {
+                        MediaFormat.MP4 -> {
+                            val base = if (trackIndex <= 1) 0f else 62f
+                            val span = if (trackIndex <= 1) 62f else 22f
+                            (base + (progress / 100f) * span).coerceIn(0f, 84f)
+                        }
+                        MediaFormat.MP3 -> (progress * 0.65f).coerceIn(0f, 65f)
+                    }
+                    val phase = when {
+                        format == MediaFormat.MP3 -> "Downloading audio"
+                        trackIndex <= 1 -> "Downloading video"
+                        else -> "Downloading audio"
+                    }
                     onProgress(scaled, "$phase  •  ${scaled.toInt()}%")
                     lastEmitMs = now
                 }
             }
 
-            val outputFile = workDir.listFiles()
-                ?.filter { it.isFile && it.length() > 0L }
-                ?.maxByOrNull {
-                    val extBonus = if (it.name.endsWith(format.extension, ignoreCase = true)) 1_000_000_000_000L else 0L
-                    extBonus + it.length()
+            val downloadedFiles = workDir.listFiles()
+                ?.filter { it.isFile && it.length() > 0L && !it.name.endsWith(".part") }
+                .orEmpty()
+            if (downloadedFiles.isEmpty()) {
+                throw IllegalStateException("Download completed but no media files were produced.")
+            }
+
+            val finalFile = File(workDir, "final_${System.currentTimeMillis()}${format.extension}")
+
+            when (format) {
+                MediaFormat.MP4 -> {
+                    val inspected = downloadedFiles.map { it to NativeMediaProcessor.inspectFile(it) }
+                    val muxed = inspected.firstOrNull { it.second.hasVideo && it.second.hasAudio }?.first
+                    if (muxed != null) {
+                        muxed.copyTo(finalFile, overwrite = true)
+                    } else {
+                        val videoFile = inspected.firstOrNull { it.second.hasVideo }?.first
+                            ?: throw IllegalStateException("Downloaded video track could not be read.")
+                        val audioFile = inspected.firstOrNull { it.second.hasAudio && it.first != videoFile }?.first
+                            ?: throw IllegalStateException("Downloaded audio track could not be read.")
+
+                        onProgress(86f, "Merging video & audio...")
+                        NativeMediaProcessor.mergeToMp4(videoFile, audioFile, finalFile) { mergePct ->
+                            val scaled = (86f + (mergePct / 100f) * 10f).coerceIn(86f, 96f)
+                            onProgress(scaled, "Merging video & audio...")
+                        }
+                    }
                 }
-                ?: throw IllegalStateException("Download completed but no output file was produced.")
+
+                MediaFormat.MP3 -> {
+                    val audioFile = downloadedFiles
+                        .firstOrNull { NativeMediaProcessor.inspectFile(it).hasAudio }
+                        ?: downloadedFiles.maxByOrNull { it.length() }
+                        ?: throw IllegalStateException("Downloaded audio track could not be read.")
+
+                    onProgress(68f, "Converting to 320 kbps MP3...")
+                    NativeMediaProcessor.convertAudioToMp3(
+                        inputAudio = audioFile,
+                        outputMp3 = finalFile,
+                        title = title,
+                        artist = artist,
+                        bitrateKbps = 320,
+                    ) { encPct ->
+                        val scaled = (68f + (encPct / 100f) * 28f).coerceIn(68f, 96f)
+                        onProgress(scaled, "Converting to 320 kbps MP3  •  ${encPct.toInt()}%")
+                    }
+                }
+            }
+
+            if (!finalFile.exists() || finalFile.length() == 0L) {
+                throw IllegalStateException("Converted output file is missing or empty.")
+            }
 
             onProgress(98f, "Saving to device...")
-            val savedUri = MediaStoreSaver.saveToDevice(context, outputFile, fileName, format)
+            val savedUri = MediaStoreSaver.saveToDevice(context, finalFile, fileName, format)
 
             return DownloadRecord(
                 id = UUID.randomUUID().toString(),
                 title = title,
                 fileName = fileName,
                 format = format,
-                fileSizeBytes = outputFile.length(),
+                fileSizeBytes = finalFile.length(),
                 contentUri = savedUri.toString(),
                 mimeType = format.mimeType,
                 timestampMs = System.currentTimeMillis(),
@@ -231,7 +291,7 @@ class JustConvertEngine(
 
     fun cancelProcess(processId: String) {
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
-        for (i in 1..3) {
+        for (i in 1..4) {
             runCatching { YoutubeDL.getInstance().destroyProcessById("${processId}_r$i") }
         }
     }
@@ -272,6 +332,10 @@ class JustConvertEngine(
             "fragment",
             "nsig",
             "signature",
+            "unsupported mime",
+            "failed to add",
+            "mpeg4writer",
+            "mediamuxer",
         )
 
         internal fun isRetryableError(err: Throwable): Boolean {

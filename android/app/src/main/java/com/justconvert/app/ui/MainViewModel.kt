@@ -36,6 +36,7 @@ data class ConvertUiState(
     val mediaInfo: MediaInfo? = null,
     val selectedVideoFormatId: String? = null,
     val selectedAudioFormatId: String? = null,
+    val selectedPlaylistIds: Set<String> = emptySet(),
     val isUpdatingEngine: Boolean = false,
 ) {
     val selectedVideoStream
@@ -46,11 +47,14 @@ data class ConvertUiState(
         get() = mediaInfo?.audioStreams?.firstOrNull { it.formatId == selectedAudioFormatId }
             ?: mediaInfo?.audioStreams?.firstOrNull()
 
+    val selectedPlaylistCount: Int
+        get() = mediaInfo?.playlistEntries?.count { it.id in selectedPlaylistIds } ?: 0
+
     val canDownload: Boolean
         get() = mediaInfo != null && !isFetching && (
-            mediaInfo.isPlaylist ||
-                (selectedFormat == MediaFormat.MP4 && selectedVideoStream != null && selectedAudioStream != null) ||
-                (selectedFormat == MediaFormat.MP3 && selectedAudioStream != null)
+            (mediaInfo.isPlaylist && selectedPlaylistCount > 0) ||
+                (!mediaInfo.isPlaylist && selectedFormat == MediaFormat.MP4 && selectedVideoStream != null && selectedAudioStream != null) ||
+                (!mediaInfo.isPlaylist && selectedFormat == MediaFormat.MP3 && selectedAudioStream != null)
             )
 }
 
@@ -92,7 +96,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onFormatSelected(format: MediaFormat) {
         if (downloadState.value is DownloadState.Active) return
-        _uiState.update { it.copy(selectedFormat = format) }
+        _uiState.update { state ->
+            val info = state.mediaInfo
+            val bestAudId = if (info != null && !info.isPlaylist) {
+                pickDefaultAudioId(info, format)
+            } else {
+                state.selectedAudioFormatId
+            }
+            state.copy(selectedFormat = format, selectedAudioFormatId = bestAudId)
+        }
     }
 
     fun onVideoStreamSelected(formatId: String) {
@@ -101,6 +113,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAudioStreamSelected(formatId: String) {
         _uiState.update { it.copy(selectedAudioFormatId = formatId) }
+    }
+
+    fun togglePlaylistEntry(entryId: String) {
+        if (downloadState.value is DownloadState.Active) return
+        _uiState.update { state ->
+            val updated = if (entryId in state.selectedPlaylistIds) {
+                state.selectedPlaylistIds - entryId
+            } else {
+                state.selectedPlaylistIds + entryId
+            }
+            state.copy(selectedPlaylistIds = updated)
+        }
+    }
+
+    fun setAllPlaylistEntriesSelected(selectAll: Boolean) {
+        if (downloadState.value is DownloadState.Active) return
+        _uiState.update { state ->
+            val ids = if (selectAll) {
+                state.mediaInfo?.playlistEntries?.map { it.id }?.toSet().orEmpty()
+            } else {
+                emptySet()
+            }
+            state.copy(selectedPlaylistIds = ids)
+        }
+    }
+
+    private fun pickDefaultAudioId(info: MediaInfo, format: MediaFormat): String? {
+        if (format == MediaFormat.MP4) {
+            // Prefer AAC (m4a) for universally compatible zero-transcode MP4 muxing
+            val aac = info.audioStreams.firstOrNull {
+                it.codecLabel.equals("AAC", ignoreCase = true) || it.ext.equals("m4a", ignoreCase = true)
+            }
+            if (aac != null) return aac.formatId
+        }
+        return info.audioStreams.firstOrNull()?.formatId
     }
 
     private fun cancelActiveFetch() {
@@ -136,6 +183,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mediaInfo = null,
                 selectedVideoFormatId = null,
                 selectedAudioFormatId = null,
+                selectedPlaylistIds = emptySet(),
             )
         }
 
@@ -144,12 +192,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val info = app.engine.fetchMediaInfo(url, processId = procId)
                 if (seq != fetchSeq) return@launch
                 activeFetchProcessId = null
-                _uiState.update {
-                    it.copy(
+                _uiState.update { cur ->
+                    cur.copy(
                         isFetching = false,
                         mediaInfo = info,
                         selectedVideoFormatId = info.videoStreams.firstOrNull()?.formatId,
-                        selectedAudioFormatId = info.audioStreams.firstOrNull()?.formatId,
+                        selectedAudioFormatId = pickDefaultAudioId(info, cur.selectedFormat),
+                        selectedPlaylistIds = info.playlistEntries.map { it.id }.toSet(),
                         fetchError = null,
                     )
                 }
@@ -170,14 +219,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val info = state.mediaInfo ?: return
         if (!state.canDownload) return
+
+        val effectiveInfo = if (info.isPlaylist) {
+            val selected = info.playlistEntries.filter { it.id in state.selectedPlaylistIds }
+            if (selected.isEmpty()) return
+            info.copy(playlistEntries = selected)
+        } else {
+            info
+        }
+
         val req = PendingDownloadRequest(
-            mediaInfo = info,
+            mediaInfo = effectiveInfo,
             format = state.selectedFormat,
             videoFormatId = state.selectedVideoStream?.formatId,
             audioFormatId = state.selectedAudioStream?.formatId,
             targetVideoHeight = state.selectedVideoStream?.height,
         )
-        // Atomically locks the session on the calling thread so rapid double-taps are ignored immediately
         DownloadForegroundService.start(context, req)
     }
 
@@ -202,6 +259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mediaInfo = null,
                 selectedVideoFormatId = null,
                 selectedAudioFormatId = null,
+                selectedPlaylistIds = emptySet(),
             )
         }
     }

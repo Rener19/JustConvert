@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from subprocess import CREATE_NO_WINDOW
 
 from pytubefix import YouTube
@@ -53,6 +54,25 @@ def format_file_size(num_bytes: int) -> str:
     return f"{num_bytes / (1024**3):.2f} GB"
 
 
+def format_duration(seconds: int | None) -> str:
+    if not seconds or seconds <= 0:
+        return ""
+    h, rem = divmod(int(seconds), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def fetch_thumbnail_bytes(url: str | None, timeout: float = 8.0) -> bytes | None:
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:
+        return None
+
+
 def resource_path(relative_path: str) -> str:
     """Resolve asset path in both development and PyInstaller bundles."""
     return os.path.join(getattr(sys, "_MEIPASS", os.path.abspath(".")), relative_path)
@@ -70,13 +90,52 @@ def fetch_youtube(url: str) -> YouTube:
     raise last_err or ValueError("Could not retrieve video streams.")
 
 
-def fetch_playlist(url: str) -> tuple[Playlist, list[str]]:
+def fetch_playlist(url: str) -> tuple[Playlist, list[dict]]:
     pl = Playlist(url)
     urls = list(pl.video_urls)
     if not urls:
         raise ValueError("No videos found in this playlist, or the playlist is private.")
     _ = pl.title
-    return pl, urls
+
+    items: list[dict] = []
+    try:
+        for idx, vid in enumerate(pl.videos, start=1):
+            v_url = getattr(vid, "watch_url", None) or (urls[idx - 1] if idx - 1 < len(urls) else "")
+            if not v_url:
+                continue
+            vid_id = getattr(vid, "video_id", "") or ""
+            try:
+                title = vid.title or f"Video {idx}"
+            except Exception:
+                title = f"Video {idx}"
+            try:
+                dur = vid.length
+            except Exception:
+                dur = None
+            try:
+                thumb = vid.thumbnail_url
+            except Exception:
+                thumb = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else None
+            items.append({
+                "url": v_url,
+                "video_id": vid_id,
+                "title": title,
+                "duration": dur,
+                "thumbnail_url": thumb,
+            })
+    except Exception:
+        pass
+
+    if not items:
+        for idx, v_url in enumerate(urls, start=1):
+            items.append({
+                "url": v_url,
+                "video_id": "",
+                "title": f"Video {idx}",
+                "duration": None,
+                "thumbnail_url": None,
+            })
+    return pl, items
 
 
 def extract_streams(yt: YouTube, kind: str) -> dict[str, int]:

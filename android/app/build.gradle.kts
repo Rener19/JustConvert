@@ -86,7 +86,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
     implementation(libs.youtubedl.library)
-    implementation(libs.youtubedl.ffmpeg)
+    implementation(libs.jump3r)
 
     debugImplementation(libs.androidx.ui.tooling)
 
