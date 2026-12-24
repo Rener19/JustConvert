@@ -75,7 +75,8 @@ def fetch_thumbnail_bytes(url: str | None, timeout: float = 8.0) -> bytes | None
 
 def resource_path(relative_path: str) -> str:
     """Resolve asset path in both development and PyInstaller bundles."""
-    return os.path.join(getattr(sys, "_MEIPASS", os.path.abspath(".")), relative_path)
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, relative_path)
 
 
 def fetch_youtube(url: str) -> YouTube:

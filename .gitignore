@@ -8,10 +8,13 @@ __pycache__/
 .venv/
 venv/
 env/
+desktop/.venv/
 
-# PyInstaller build artifacts (keep JustConvert.spec and root JustConvert.exe)
+# PyInstaller build artifacts (keep desktop/JustConvert.spec and desktop/JustConvert.exe)
 build/
 dist/
+desktop/build/
+desktop/dist/
 
 # IDEs & Editors
 .idea/
@@ -34,4 +37,3 @@ android/**/build/
 android/captures/
 *.keystore
 *.jks
-
