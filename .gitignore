@@ -26,3 +26,12 @@ GEMINI.md
 Thumbs.db
 *.tmp
 *.log
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/**/build/
+android/captures/
+*.keystore
+*.jks
+

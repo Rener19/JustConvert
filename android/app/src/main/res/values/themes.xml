@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.JustConvert" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/jc_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
