@@ -116,6 +116,8 @@ class MediaParserTest {
                 {"id": "vid1", "title": "Track One", "duration": 180},
                 {"id": "vid2", "title": "[Deleted video]"},
                 {"id": "vid3", "title": "[Private video]"},
+                {"id": "vid3b", "title": "[Unavailable video]"},
+                {"id": "vid3c", "title": "Region Blocked Song", "availability": "unavailable"},
                 {"id": "vid4", "title": "Track Two", "url": "https://www.youtube.com/watch?v=vid4", "duration": 210}
               ]
             }

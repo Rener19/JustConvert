@@ -16,6 +16,20 @@ object MediaParser {
         "www.youtu.be",
     )
 
+    private val unavailableTitles = setOf(
+        "[deleted video]",
+        "[private video]",
+        "[unavailable video]",
+        "[video unavailable]",
+    )
+    private val unavailableStates = setOf(
+        "private",
+        "needs_auth",
+        "unavailable",
+        "subscriber_only",
+        "premium_only",
+    )
+
     fun extractUrl(rawText: String?): String? {
         if (rawText.isNullOrBlank()) return null
         return urlRegex.find(rawText.trim())?.value?.trimEnd('.', ',', ')', ']')
@@ -114,7 +128,17 @@ object MediaParser {
                     val item = entriesArr.optJSONObject(i) ?: continue
                     val id = item.optString("id", "").trim()
                     val title = item.optString("title", "").ifBlank { "Video ${i + 1}" }
-                    if (title.equals("[Deleted video]", ignoreCase = true) || title.equals("[Private video]", ignoreCase = true)) {
+                    val availability = item.optString("availability", "").trim().lowercase(Locale.US)
+                    val titleLower = title.trim().lowercase(Locale.US)
+                    if (titleLower in unavailableTitles || availability in unavailableStates) {
+                        continue
+                    }
+                    // yt-dlp flat-playlist sometimes marks hidden/unavailable entries with no channel and no duration
+                    val hasChannel = item.optString("channel", "").isNotBlank() ||
+                        item.optString("uploader", "").isNotBlank() ||
+                        item.optString("channel_id", "").isNotBlank()
+                    val rawDur = item.optLong("duration", -1L)
+                    if (!hasChannel && rawDur <= 0L && titleLower.startsWith("[") && titleLower.endsWith("]")) {
                         continue
                     }
                     val itemUrl = item.optString("webpage_url", "").ifBlank {

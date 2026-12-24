@@ -104,6 +104,97 @@ def fetch_youtube(url: str) -> YouTube:
     raise last_err or ValueError("Could not retrieve video streams.")
 
 
+def _parse_duration_str(text: str | None) -> int | None:
+    if not text:
+        return None
+    parts = text.strip().split(":")
+    if not (2 <= len(parts) <= 3) or not all(p.isdigit() for p in parts):
+        return None
+    total = 0
+    for p in parts:
+        total = total * 60 + int(p)
+    return total if total > 0 else None
+
+
+def _extract_initial_playlist_metadata(initial_data: dict) -> dict[str, dict]:
+    """Extract {video_id: {title, duration, thumbnail_url}} from playlist initial_data in one pass."""
+    meta: dict[str, dict] = {}
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            if "lockupViewModel" in obj and isinstance(obj["lockupViewModel"], dict):
+                lvm = obj["lockupViewModel"]
+                vid_id = (lvm.get("contentId") or "").strip()
+                if vid_id and vid_id not in meta:
+                    title = (
+                        lvm.get("metadata", {})
+                        .get("lockupMetadataViewModel", {})
+                        .get("title", {})
+                        .get("content", "")
+                        .strip()
+                    )
+                    thumb_vm = lvm.get("contentImage", {}).get("thumbnailViewModel", {})
+                    sources = thumb_vm.get("image", {}).get("sources") or []
+                    thumb = sources[-1].get("url") if sources and isinstance(sources[-1], dict) else None
+                    dur_text = None
+                    for ov in thumb_vm.get("overlays") or []:
+                        badges = ov.get("thumbnailBottomOverlayViewModel", {}).get("badges") or []
+                        for b in badges:
+                            t = b.get("thumbnailBadgeViewModel", {}).get("text", "")
+                            if ":" in t:
+                                dur_text = t
+                                break
+                        if dur_text:
+                            break
+                    meta[vid_id] = {
+                        "title": title,
+                        "duration": _parse_duration_str(dur_text),
+                        "thumbnail_url": thumb or f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
+                    }
+            elif "playlistVideoRenderer" in obj and isinstance(obj["playlistVideoRenderer"], dict):
+                pvr = obj["playlistVideoRenderer"]
+                vid_id = (pvr.get("videoId") or "").strip()
+                if vid_id and vid_id not in meta:
+                    runs = pvr.get("title", {}).get("runs") or []
+                    title = "".join(r.get("text", "") for r in runs).strip() or pvr.get("title", {}).get("simpleText", "").strip()
+                    dur_sec = pvr.get("lengthSeconds")
+                    dur = int(dur_sec) if isinstance(dur_sec, (int, str)) and str(dur_sec).isdigit() else _parse_duration_str(pvr.get("lengthText", {}).get("simpleText"))
+                    thumbs = pvr.get("thumbnail", {}).get("thumbnails") or []
+                    thumb = thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else None
+                    meta[vid_id] = {
+                        "title": title,
+                        "duration": dur,
+                        "thumbnail_url": thumb or f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg",
+                    }
+            for val in obj.values():
+                walk(val)
+        elif isinstance(obj, list):
+            for val in obj:
+                walk(val)
+
+    try:
+        walk(initial_data)
+    except Exception:
+        pass
+    return meta
+
+
+def _video_id_from_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            return qs["v"][0]
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts and parts[0] in ("shorts", "embed") and len(parts) > 1:
+            return parts[1]
+        if "youtu.be" in parsed.netloc and parts:
+            return parts[0]
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_playlist(url: str) -> tuple[Playlist, list[dict]]:
     pl = Playlist(url)
     urls = list(pl.video_urls)
@@ -111,43 +202,26 @@ def fetch_playlist(url: str) -> tuple[Playlist, list[dict]]:
         raise ValueError("No videos found in this playlist, or the playlist is private.")
     _ = pl.title
 
+    fast_meta = _extract_initial_playlist_metadata(getattr(pl, "initial_data", {}) or {})
     items: list[dict] = []
-    try:
-        for idx, vid in enumerate(pl.videos, start=1):
-            v_url = getattr(vid, "watch_url", None) or (urls[idx - 1] if idx - 1 < len(urls) else "")
-            if not v_url:
-                continue
-            vid_id = getattr(vid, "video_id", "") or ""
-            try:
-                title = vid.title or f"Video {idx}"
-            except Exception:
-                title = f"Video {idx}"
-            try:
-                dur = vid.length
-            except Exception:
-                dur = None
-            try:
-                thumb = vid.thumbnail_url
-            except Exception:
-                thumb = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else None
+    for idx, v_url in enumerate(urls, start=1):
+        vid_id = _video_id_from_url(v_url)
+        info = fast_meta.get(vid_id)
+        if info and info.get("title"):
             items.append({
                 "url": v_url,
                 "video_id": vid_id,
-                "title": title,
-                "duration": dur,
-                "thumbnail_url": thumb,
+                "title": info["title"],
+                "duration": info.get("duration"),
+                "thumbnail_url": info.get("thumbnail_url") or (f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else None),
             })
-    except Exception:
-        pass
-
-    if not items:
-        for idx, v_url in enumerate(urls, start=1):
+        else:
             items.append({
                 "url": v_url,
-                "video_id": "",
+                "video_id": vid_id,
                 "title": f"Video {idx}",
                 "duration": None,
-                "thumbnail_url": None,
+                "thumbnail_url": f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else None,
             })
     return pl, items
 
