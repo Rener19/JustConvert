@@ -145,6 +145,12 @@ fun ConvertScreen(
                                 inactiveContainerColor = JustConvertColors.Surface,
                                 inactiveContentColor = JustConvertColors.TextSecondary,
                                 inactiveBorderColor = JustConvertColors.BorderStrong,
+                                disabledActiveContainerColor = JustConvertColors.SurfaceDark,
+                                disabledActiveContentColor = JustConvertColors.TextMuted,
+                                disabledActiveBorderColor = JustConvertColors.Teal.copy(alpha = 0.45f),
+                                disabledInactiveContainerColor = JustConvertColors.SurfaceDark,
+                                disabledInactiveContentColor = JustConvertColors.TextMuted,
+                                disabledInactiveBorderColor = JustConvertColors.Border,
                             ),
                             icon = {
                                 Icon(
@@ -182,17 +188,20 @@ fun ConvertScreen(
                         onClick = onResetClick,
                         enabled = !isDownloading,
                         shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, JustConvertColors.BorderStrong),
+                        border = BorderStroke(1.dp, if (isDownloading) JustConvertColors.Border else JustConvertColors.BorderStrong),
                         modifier = Modifier.height(52.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = null,
-                            tint = JustConvertColors.TextSecondary,
+                            tint = if (isDownloading) JustConvertColors.TextMuted else JustConvertColors.TextSecondary,
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.size(6.dp))
-                        Text("Reset", color = JustConvertColors.TextPrimary)
+                        Text(
+                            "Reset",
+                            color = if (isDownloading) JustConvertColors.TextMuted else JustConvertColors.TextPrimary,
+                        )
                     }
 
                     BrandGradientButton(

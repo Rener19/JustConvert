@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -144,6 +145,7 @@ private fun JustConvertRoot(
     val history by viewModel.historyRecords.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var awaitingNotifPermission by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarMessages.collect { message ->
@@ -151,17 +153,27 @@ private fun JustConvertRoot(
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.switchToConvertEvents.collect {
+            selectedTab = 0
+        }
+    }
+
     // Request POST_NOTIFICATIONS on Android 13+ before starting background download service
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { _ ->
+        awaitingNotifPermission = false
         viewModel.startDownload(context)
     }
 
     val triggerDownload: () -> Unit = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (awaitingNotifPermission) {
+            // Ignore duplicate taps while permission prompt is open
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            awaitingNotifPermission = true
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             viewModel.startDownload(context)

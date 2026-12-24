@@ -8,12 +8,14 @@ import androidx.lifecycle.viewModelScope
 import com.justconvert.app.JustConvertApplication
 import com.justconvert.app.data.DownloadRecord
 import com.justconvert.app.data.DownloadState
+import com.justconvert.app.data.JustConvertEngine
 import com.justconvert.app.data.MediaFormat
 import com.justconvert.app.data.MediaInfo
 import com.justconvert.app.data.MediaParser
 import com.justconvert.app.service.DownloadForegroundService
 import com.justconvert.app.service.DownloadSessionBus
 import com.justconvert.app.service.PendingDownloadRequest
+import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -65,7 +67,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
+    private val _switchToConvertEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    val switchToConvertEvents: SharedFlow<Unit> = _switchToConvertEvents.asSharedFlow()
+
     private var fetchJob: Job? = null
+    private var activeFetchProcessId: String? = null
     private var fetchSeq = 0
 
     fun onUrlChanged(newUrl: String) {
@@ -74,6 +80,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onSharedTextReceived(sharedText: String?) {
         val extracted = MediaParser.extractUrl(sharedText) ?: return
+        _switchToConvertEvents.tryEmit(Unit)
         if (downloadState.value is DownloadState.Active) {
             _snackbarMessages.tryEmit("A download is in progress. Wait for it to finish first.")
             return
@@ -96,6 +103,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedAudioFormatId = formatId) }
     }
 
+    private fun cancelActiveFetch() {
+        activeFetchProcessId?.let { app.engine.cancelProcess(it) }
+        activeFetchProcessId = null
+        fetchJob?.cancel()
+        fetchJob = null
+    }
+
     fun fetchMedia() {
         val raw = _uiState.value.urlInput.trim()
         val url = MediaParser.extractUrl(raw) ?: raw
@@ -108,8 +122,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        fetchJob?.cancel()
+        cancelActiveFetch()
         val seq = ++fetchSeq
+        val procId = "fetch_${seq}_${System.currentTimeMillis()}"
+        activeFetchProcessId = procId
         DownloadSessionBus.resetIfIdleOrFinished()
 
         _uiState.update {
@@ -125,8 +141,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         fetchJob = viewModelScope.launch {
             try {
-                val info = app.engine.fetchMediaInfo(url)
+                val info = app.engine.fetchMediaInfo(url, processId = procId)
                 if (seq != fetchSeq) return@launch
+                activeFetchProcessId = null
                 _uiState.update {
                     it.copy(
                         isFetching = false,
@@ -138,9 +155,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (_: CancellationException) {
                 // Cancelled cleanly via Reset or new fetch
+            } catch (_: YoutubeDL.CanceledException) {
+                // Cancelled cleanly via Reset or new fetch
             } catch (e: Exception) {
                 if (seq != fetchSeq) return@launch
-                val msg = e.message?.take(180) ?: "Failed to fetch streams from YouTube."
+                activeFetchProcessId = null
+                val msg = JustConvertEngine.cleanErrorMessage(e.message) ?: "Failed to fetch streams from YouTube."
                 _uiState.update { it.copy(isFetching = false, fetchError = msg) }
             }
         }
@@ -149,16 +169,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startDownload(context: Context) {
         val state = _uiState.value
         val info = state.mediaInfo ?: return
-        if (downloadState.value is DownloadState.Active) {
-            _snackbarMessages.tryEmit("A download is already running.")
-            return
-        }
+        if (!state.canDownload) return
         val req = PendingDownloadRequest(
             mediaInfo = info,
             format = state.selectedFormat,
             videoFormatId = state.selectedVideoStream?.formatId,
             audioFormatId = state.selectedAudioStream?.formatId,
+            targetVideoHeight = state.selectedVideoStream?.height,
         )
+        // Atomically locks the session on the calling thread so rapid double-taps are ignored immediately
         DownloadForegroundService.start(context, req)
     }
 
@@ -172,8 +191,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _snackbarMessages.tryEmit("Wait for or cancel the active download before resetting.")
             return
         }
-        fetchJob?.cancel()
         fetchSeq++
+        cancelActiveFetch()
         DownloadSessionBus.resetIfIdleOrFinished()
         _uiState.update {
             it.copy(
@@ -205,5 +224,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearHistory() {
         app.historyStore.clearAll()
         _snackbarMessages.tryEmit("Download history cleared")
+    }
+
+    override fun onCleared() {
+        cancelActiveFetch()
+        super.onCleared()
     }
 }

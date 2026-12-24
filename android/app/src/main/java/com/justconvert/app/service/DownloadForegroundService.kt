@@ -17,9 +17,12 @@ import com.justconvert.app.MainActivity
 import com.justconvert.app.R
 import com.justconvert.app.data.DownloadRecord
 import com.justconvert.app.data.DownloadState
+import com.justconvert.app.data.JustConvertEngine
 import com.justconvert.app.data.MediaFormat
 import com.justconvert.app.data.MediaInfo
 import com.justconvert.app.data.MediaParser
+import com.justconvert.app.data.PlaylistEntry
+import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,19 +37,56 @@ import kotlinx.coroutines.launch
 
 /**
  * Shared in-process bridge between DownloadForegroundService and Compose ViewModels.
+ * Synchronized to guarantee rapid button taps can never launch overlapping download jobs.
  */
 object DownloadSessionBus {
+    private val lock = Any()
     private val _state = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val state: StateFlow<DownloadState> = _state.asStateFlow()
 
     @Volatile
-    var pendingJob: PendingDownloadRequest? = null
+    private var pendingJob: PendingDownloadRequest? = null
 
-    internal fun update(newState: DownloadState) {
+    fun tryBegin(request: PendingDownloadRequest): Boolean = synchronized(lock) {
+        if (_state.value is DownloadState.Active) return false
+        pendingJob = request
+        val total = if (request.mediaInfo.isPlaylist) request.mediaInfo.playlistEntries.size else 1
+        val firstTitle = if (request.mediaInfo.isPlaylist) {
+            request.mediaInfo.playlistEntries.firstOrNull()?.title ?: request.mediaInfo.title
+        } else {
+            request.mediaInfo.title
+        }
+        val initialPhase = if (request.mediaInfo.isPlaylist) {
+            "[1/$total] Starting playlist..."
+        } else {
+            "Starting download..."
+        }
+        _state.value = DownloadState.Active(
+            title = firstTitle,
+            phaseLabel = initialPhase,
+            progressPercent = 0f,
+            currentItem = 1,
+            totalItems = total,
+        )
+        true
+    }
+
+    internal fun consumePending(): PendingDownloadRequest? = synchronized(lock) {
+        val req = pendingJob
+        pendingJob = null
+        req
+    }
+
+    internal fun failStart(message: String) = synchronized(lock) {
+        pendingJob = null
+        _state.value = DownloadState.Failed(message)
+    }
+
+    internal fun update(newState: DownloadState) = synchronized(lock) {
         _state.value = newState
     }
 
-    fun resetIfIdleOrFinished() {
+    fun resetIfIdleOrFinished() = synchronized(lock) {
         if (_state.value !is DownloadState.Active) {
             _state.value = DownloadState.Idle
         }
@@ -58,14 +98,19 @@ data class PendingDownloadRequest(
     val format: MediaFormat,
     val videoFormatId: String?,
     val audioFormatId: String?,
+    val targetVideoHeight: Int? = null,
 )
 
 class DownloadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
+
     @Volatile
     private var activeProcessId: String? = null
+
+    @Volatile
+    private var isCancelled: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,15 +122,24 @@ class DownloadForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val request = DownloadSessionBus.pendingJob ?: run {
+        // Ignore duplicate start commands if a download job is already executing
+        if (activeJob?.isActive == true) {
+            return START_NOT_STICKY
+        }
+
+        val request = DownloadSessionBus.consumePending() ?: run {
             stopSelf()
             return START_NOT_STICKY
         }
-        DownloadSessionBus.pendingJob = null
 
+        isCancelled = false
         val initialNotification = buildProgressNotification(
             title = request.mediaInfo.title,
-            text = "Preparing download...",
+            text = if (request.mediaInfo.isPlaylist) {
+                "[1/${request.mediaInfo.playlistEntries.size}] Starting playlist..."
+            } else {
+                "Preparing download..."
+            },
             progress = 0,
             indeterminate = true,
         )
@@ -99,7 +153,6 @@ class DownloadForegroundService : Service() {
             startForeground(NOTIFICATION_ID, initialNotification)
         }
 
-        activeJob?.cancel()
         activeJob = serviceScope.launch {
             runDownloadJob(request)
         }
@@ -133,9 +186,11 @@ class DownloadForegroundService : Service() {
                     format = req.format,
                     videoFormatId = req.videoFormatId,
                     audioFormatId = req.audioFormatId,
+                    targetVideoHeight = req.targetVideoHeight,
                     fileName = fileName,
                     processId = procId,
                 ) { pct, phase ->
+                    if (isCancelled) return@downloadSingleToDevice
                     DownloadSessionBus.update(
                         DownloadState.Active(
                             title = req.mediaInfo.title,
@@ -164,18 +219,42 @@ class DownloadForegroundService : Service() {
                 val usedNames = mutableSetOf<String>()
                 var completedCount = 0
                 var lastSaved: DownloadRecord? = null
-                val failedFirstPass = mutableListOf<Pair<Int, com.justconvert.app.data.PlaylistEntry>>()
+                val failedFirstPass = mutableListOf<Pair<Int, PlaylistEntry>>()
                 var lastNotifMs = 0L
 
                 suspend fun downloadEntry(
                     idxLabel: String,
                     currentIdx: Int,
                     batchTotal: Int,
-                    entry: com.justconvert.app.data.PlaylistEntry,
+                    entry: PlaylistEntry,
                     isRetry: Boolean,
                 ): DownloadRecord {
                     val procId = "dl_pl_${currentIdx}_${System.currentTimeMillis()}"
                     activeProcessId = procId
+                    val baseOverall = (((currentIdx - 1).toFloat() / batchTotal) * 100f).coerceIn(0f, 99f)
+
+                    // Immediately publish active state before yt-dlp extraction starts
+                    DownloadSessionBus.update(
+                        DownloadState.Active(
+                            title = entry.title,
+                            phaseLabel = "${idxLabel}Preparing...",
+                            progressPercent = if (isRetry) 0f else baseOverall,
+                            currentItem = currentIdx,
+                            totalItems = batchTotal,
+                            isRetryPass = isRetry,
+                        )
+                    )
+                    nm.notify(
+                        NOTIFICATION_ID,
+                        buildProgressNotification(
+                            title = "${req.mediaInfo.title} ($currentIdx/$batchTotal)",
+                            text = "${idxLabel}${entry.title}",
+                            progress = (if (isRetry) 0f else baseOverall).toInt(),
+                            indeterminate = false,
+                        ),
+                    )
+                    lastNotifMs = System.currentTimeMillis()
+
                     val fileName = MediaParser.uniqueFileName(entry.title, req.format.extension, usedNames)
                     return engine.downloadSingleToDevice(
                         url = entry.url,
@@ -186,6 +265,7 @@ class DownloadForegroundService : Service() {
                         fileName = fileName,
                         processId = procId,
                     ) { pct, phase ->
+                        if (isCancelled) return@downloadSingleToDevice
                         val overall = (((currentIdx - 1) + (pct / 100f)) / batchTotal * 100f).coerceIn(0f, 99f)
                         DownloadSessionBus.update(
                             DownloadState.Active(
@@ -214,6 +294,7 @@ class DownloadForegroundService : Service() {
                 }
 
                 for ((i, entry) in entries.withIndex()) {
+                    if (isCancelled) throw CancellationException("Cancelled by user")
                     val num = i + 1
                     try {
                         val rec = downloadEntry("[$num/$total] ", num, total, entry, isRetry = false)
@@ -222,16 +303,30 @@ class DownloadForegroundService : Service() {
                         completedCount++
                     } catch (ce: CancellationException) {
                         throw ce
+                    } catch (ce: YoutubeDL.CanceledException) {
+                        throw CancellationException("Cancelled", ce)
                     } catch (_: Exception) {
+                        if (isCancelled) throw CancellationException("Cancelled by user")
                         failedFirstPass.add(num to entry)
                     }
                     if (num < total) delay(400L)
                 }
 
                 val skippedNotes = mutableListOf<String>()
-                if (failedFirstPass.isNotEmpty()) {
-                    delay(1800L)
+                if (failedFirstPass.isNotEmpty() && !isCancelled) {
+                    DownloadSessionBus.update(
+                        DownloadState.Active(
+                            title = failedFirstPass.first().second.title,
+                            phaseLabel = "Retrying ${failedFirstPass.size} failed ${if (failedFirstPass.size == 1) "video" else "videos"}...",
+                            progressPercent = 0f,
+                            currentItem = 1,
+                            totalItems = failedFirstPass.size,
+                            isRetryPass = true,
+                        )
+                    )
+                    delay(1500L)
                     for ((rIdx, pair) in failedFirstPass.withIndex()) {
+                        if (isCancelled) throw CancellationException("Cancelled by user")
                         val (origNum, entry) = pair
                         val retryNum = rIdx + 1
                         try {
@@ -247,41 +342,62 @@ class DownloadForegroundService : Service() {
                             completedCount++
                         } catch (ce: CancellationException) {
                             throw ce
+                        } catch (ce: YoutubeDL.CanceledException) {
+                            throw CancellationException("Cancelled", ce)
                         } catch (err: Exception) {
-                            skippedNotes.add("#$origNum ${entry.title.take(28)}: ${err.message?.take(40) ?: "Failed"}")
+                            if (isCancelled) throw CancellationException("Cancelled by user")
+                            val shortReason = JustConvertEngine.cleanErrorMessage(err.message)?.take(72) ?: "Failed"
+                            skippedNotes.add("#$origNum ${entry.title.take(26)}: $shortReason")
                         }
-                        if (retryNum < failedFirstPass.size) delay(700L)
+                        if (retryNum < failedFirstPass.size) delay(600L)
                     }
                 }
 
                 val folderLabel = if (req.format == MediaFormat.MP4) "Movies/JustConvert" else "Music/JustConvert"
-                val summary = "$completedCount/$total saved to $folderLabel"
-                DownloadSessionBus.update(
-                    DownloadState.Completed(
-                        summary = summary,
-                        lastRecord = lastSaved,
-                        skippedNotes = skippedNotes,
+                if (completedCount == 0) {
+                    val reason = skippedNotes.firstOrNull() ?: "No videos in this playlist could be downloaded."
+                    val msg = "0/$total downloaded. $reason"
+                    DownloadSessionBus.update(DownloadState.Failed(msg))
+                    showCompletionNotification("Playlist failed", msg)
+                } else {
+                    val summary = "$completedCount/$total saved to $folderLabel"
+                    DownloadSessionBus.update(
+                        DownloadState.Completed(
+                            summary = summary,
+                            lastRecord = lastSaved,
+                            skippedNotes = skippedNotes,
+                        )
                     )
-                )
-                showCompletionNotification("Playlist complete", summary)
+                    showCompletionNotification("Playlist complete", summary)
+                }
             }
         } catch (_: CancellationException) {
             DownloadSessionBus.update(DownloadState.Idle)
+        } catch (_: YoutubeDL.CanceledException) {
+            DownloadSessionBus.update(DownloadState.Idle)
         } catch (err: Exception) {
-            val msg = err.message?.take(160) ?: "Download failed unexpectedly."
-            DownloadSessionBus.update(DownloadState.Failed(msg))
-            showCompletionNotification("Download failed", msg)
+            if (isCancelled) {
+                DownloadSessionBus.update(DownloadState.Idle)
+            } else {
+                val msg = JustConvertEngine.cleanErrorMessage(err.message) ?: "Download failed unexpectedly."
+                DownloadSessionBus.update(DownloadState.Failed(msg))
+                showCompletionNotification("Download failed", msg)
+            }
         } finally {
             activeProcessId = null
+            activeJob = null
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
     private fun cancelActiveDownload() {
+        isCancelled = true
         val app = application as JustConvertApplication
         activeProcessId?.let { app.engine.cancelProcess(it) }
         activeJob?.cancel()
+        activeJob = null
+        activeProcessId = null
         DownloadSessionBus.update(DownloadState.Idle)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -366,19 +482,28 @@ class DownloadForegroundService : Service() {
         const val ACTION_START = "com.justconvert.app.ACTION_START"
         const val ACTION_CANCEL = "com.justconvert.app.ACTION_CANCEL"
 
-        fun start(context: Context, request: PendingDownloadRequest) {
-            DownloadSessionBus.pendingJob = request
+        fun start(context: Context, request: PendingDownloadRequest): Boolean {
+            if (!DownloadSessionBus.tryBegin(request)) {
+                return false
+            }
             val intent = Intent(context, DownloadForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            ContextCompat.startForegroundService(context, intent)
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: Exception) {
+                DownloadSessionBus.failStart("Could not start download service: ${e.message?.take(100) ?: "unknown error"}")
+                false
+            }
         }
 
         fun cancel(context: Context) {
             val intent = Intent(context, DownloadForegroundService::class.java).apply {
                 action = ACTION_CANCEL
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
+                .onFailure { DownloadSessionBus.update(DownloadState.Idle) }
         }
     }
 }
