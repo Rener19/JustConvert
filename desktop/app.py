@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import END, Canvas, Entry, PhotoImage, Tk, filedialog
 
 from downloader import (
@@ -56,7 +57,7 @@ class JustConvertApp:
     WINDOW_W = 560
     IDLE_H = 384
     VIDEO_H = 476
-    PLAYLIST_H = 594
+    PLAYLIST_H = 664
     PLACEHOLDER = "Paste YouTube video or playlist URL here..."
 
     def __init__(self):
@@ -183,8 +184,8 @@ class JustConvertApp:
         self.aud_dropdown = DarkDropdown(self.stream_panel, 232, 30, "Audio stream...", lambda c: setattr(self, "audtag", self.mp3_options.get(c)))
         self.aud_only_dropdown = DarkDropdown(self.stream_panel, content_w - 28, 30, "Audio stream...", lambda c: setattr(self, "audtag", self.mp3_options.get(c)))
 
-        # Playlist Checkable Video List (capped to 5 visible rows with scrollbar)
-        self.playlist_checklist = PlaylistChecklist(self.outer, content_w, 190, on_change=self._on_playlist_selection_change)
+        # Playlist Checkable Video List (capped to 5 visible rows with per-video thumbnails & scrollbar)
+        self.playlist_checklist = PlaylistChecklist(self.outer, content_w, 260, on_change=self._on_playlist_selection_change)
 
         # Bottom Progress & Output Section (self-contained canvas moved smoothly on resize)
         self.bottom_bar = Canvas(self.outer, width=content_w, height=100, bg=COLORS["bg"], highlightthickness=0, bd=0)
@@ -226,7 +227,7 @@ class JustConvertApp:
             self.outer.itemconfigure(self.media_title_id, state="hidden")
             self.preview_card.place(x=pad_x, y=172)
             self.playlist_checklist.place(x=pad_x, y=270)
-            bottom_y = 474
+            bottom_y = 544
         else:
             target_h = self.IDLE_H
             self.outer.itemconfigure(self.media_title_id, state="normal")
@@ -561,8 +562,40 @@ class JustConvertApp:
 
         self.playlist_checklist.set_disabled(False)
         self.playlist_checklist.set_items(items)
+        self._load_playlist_item_thumbnails_async(items, seq)
         self.fetch_btn.set_disabled(True)
         self.fetch_btn.set_text("Loaded")
+
+    def _load_playlist_item_thumbnails_async(self, items: list[dict], seq: int):
+        def fetch_one(idx: int, item: dict):
+            if seq != self._fetch_seq or self.app_closed:
+                return
+            vid_id = item.get("video_id") or ""
+            url = f"https://i.ytimg.com/vi/{vid_id}/mqdefault.jpg" if vid_id else item.get("thumbnail_url")
+            raw = fetch_thumbnail_bytes(url, timeout=6.0)
+            if not raw and url != item.get("thumbnail_url"):
+                raw = fetch_thumbnail_bytes(item.get("thumbnail_url"), timeout=6.0)
+            if not raw or seq != self._fetch_seq or self.app_closed:
+                return
+            self._ui(lambda i=idx, data=raw: self._apply_playlist_item_thumb(i, data, seq))
+
+        def runner():
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for idx, item in enumerate(items):
+                    if seq != self._fetch_seq or self.app_closed:
+                        break
+                    pool.submit(fetch_one, idx, item)
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _apply_playlist_item_thumb(self, idx: int, raw: bytes, seq: int):
+        if seq != self._fetch_seq or self._layout_mode != "playlist":
+            return
+        w, h = PlaylistChecklist.THUMB_W, PlaylistChecklist.THUMB_H
+        normal = make_thumbnail_photo(raw, w, h, radius=5, dim=False)
+        dimmed = make_thumbnail_photo(raw, w, h, radius=5, dim=True)
+        if normal is not None and dimmed is not None:
+            self.playlist_checklist.set_item_thumbnail(idx, normal, dimmed)
 
     def _display_streams(self, yt, file_type: int, seq: int | None = None, reload_thumb: bool = True):
         self._hide_streams()

@@ -574,11 +574,13 @@ class DarkDropdown(_CanvasControl):
 
 
 class PlaylistChecklist(Canvas):
-    """Scrollable dark checklist capped to 5 visible rows with mousewheel and draggable scrollbar."""
+    """Scrollable dark checklist capped to 5 visible rows with thumbnails and draggable scrollbar."""
 
     HEADER_H = 30
-    ROW_H = 30
+    ROW_H = 44
     MAX_VISIBLE = 5
+    THUMB_W = 56
+    THUMB_H = 32
 
     def __init__(self, parent, width: int, height: int, on_change=None, bg=COLORS["surface_dark"]):
         super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
@@ -586,6 +588,7 @@ class PlaylistChecklist(Canvas):
         self._on_change = on_change
         self._items: list[dict] = []
         self._checked: list[bool] = []
+        self._thumbs: dict[int, tuple[PhotoImage, PhotoImage]] = {}
         self._scroll_offset = 0
         self._hover_row = -1
         self._hover_toggle = False
@@ -605,11 +608,18 @@ class PlaylistChecklist(Canvas):
     def set_items(self, items: list[dict]):
         self._items = list(items)
         self._checked = [True] * len(self._items)
+        self._thumbs.clear()
         self._scroll_offset = 0
         self._hover_row = -1
         self._hover_toggle = False
         self._redraw()
         self._notify()
+
+    def set_item_thumbnail(self, idx: int, normal: PhotoImage, dimmed: PhotoImage):
+        if 0 <= idx < len(self._items):
+            self._thumbs[idx] = (normal, dimmed)
+            if self._scroll_offset <= idx < self._scroll_offset + self._vis_rows:
+                self._redraw()
 
     def set_disabled(self, disabled: bool):
         self._disabled = disabled
@@ -748,17 +758,26 @@ class PlaylistChecklist(Canvas):
             else:
                 draw_box(self, cb_x, cb_y, 16, 16, 4, fill=COLORS["surface_active"], border=COLORS["border_strong"] if not self._disabled else COLORS["border"])
 
-            # Index + Title + Duration
-            num_txt = f"{idx + 1}."
-            self.create_text(35, mid, text=num_txt, anchor="w", fill=COLORS["text_muted"], font=(FONT_FAMILY, 8))
-            dur = item.get("duration_str", "")
-            dur_w = 44 if dur else 0
-            title_avail = self._cw - rpad - 58 - dur_w
-            title_txt = truncate_text(item.get("title", f"Video {idx + 1}"), max(14, int(title_avail / 6.2)))
+            # Per-video 16:9 thumbnail (56x32 rounded)
+            tx, ty = 36, int(mid - self.THUMB_H / 2)
+            thumb_pair = self._thumbs.get(idx)
+            if thumb_pair is not None:
+                img = thumb_pair[0] if (checked and not self._disabled) else thumb_pair[1]
+                self.create_image(tx, ty, anchor="nw", image=img)
+            else:
+                draw_box(self, tx, ty, self.THUMB_W, self.THUMB_H, 5, fill=COLORS["surface_active"], border=COLORS["border"])
+                self.create_text(tx + self.THUMB_W / 2, mid, text="▶", fill=COLORS["text_muted"], font=(FONT_FAMILY, 8))
+
+            # Title + "#idx • duration" subtitle
+            text_x = tx + self.THUMB_W + 10
+            title_avail = self._cw - rpad - text_x - 6
+            title_txt = truncate_text(item.get("title", f"Video {idx + 1}"), max(14, int(title_avail / 6.3)))
             t_col = (COLORS["text"] if checked else COLORS["text_muted"]) if not self._disabled else COLORS["text_muted"]
-            self.create_text(56, mid, text=title_txt, anchor="w", fill=t_col, font=(FONT_FAMILY, 9))
-            if dur:
-                self.create_text(self._cw - rpad - 4, mid, text=dur, anchor="e", fill=COLORS["text_muted"], font=(FONT_FAMILY, 8))
+            self.create_text(text_x, mid - 7, text=title_txt, anchor="w", fill=t_col, font=(FONT_FAMILY, 9))
+
+            dur = item.get("duration_str", "")
+            meta_txt = f"#{idx + 1}  •  {dur}" if dur else f"#{idx + 1}"
+            self.create_text(text_x, mid + 9, text=meta_txt, anchor="w", fill=COLORS["text_muted"], font=(FONT_FAMILY, 7))
 
         if has_scroll:
             track_top = self._list_top + 2
@@ -769,13 +788,16 @@ class PlaylistChecklist(Canvas):
             draw_box(self, self._cw - 10, ty, 5, th, 2.5, fill=COLORS["border_focus"] if not self._disabled else "#3D4E63")
 
 
-def make_thumbnail_photo(image_bytes: bytes | None, w: int, h: int, radius: int = 8) -> PhotoImage | None:
+def make_thumbnail_photo(image_bytes: bytes | None, w: int, h: int, radius: int = 8, dim: bool = False) -> PhotoImage | None:
     """Decode JPEG/WebP/PNG bytes via Pillow into a rounded 16:9 anti-aliased PhotoImage."""
     if not image_bytes or Image is None:
         return None
     try:
         src = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
         fitted = ImageOps.fit(src, (w, h), method=Image.Resampling.LANCZOS)
+        if dim:
+            bg = Image.new("RGBA", (w, h), (*_hex_rgb(COLORS["surface_dark"]), 255))
+            fitted = Image.blend(bg, fitted, 0.42)
         # 2x supersampled rounded-rectangle alpha mask for crisp corners
         mask = Image.new("L", (w * 2, h * 2), 0)
         draw = ImageDraw.Draw(mask)
