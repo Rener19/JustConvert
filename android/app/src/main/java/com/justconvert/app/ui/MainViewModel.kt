@@ -2,21 +2,25 @@ package com.justconvert.app.ui
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.justconvert.app.JustConvertApplication
+import com.justconvert.app.data.DeleteFileResult
 import com.justconvert.app.data.DownloadRecord
 import com.justconvert.app.data.DownloadState
 import com.justconvert.app.data.JustConvertEngine
 import com.justconvert.app.data.MediaFormat
 import com.justconvert.app.data.MediaInfo
 import com.justconvert.app.data.MediaParser
+import com.justconvert.app.data.MediaStoreSaver
 import com.justconvert.app.service.DownloadForegroundService
 import com.justconvert.app.service.DownloadSessionBus
 import com.justconvert.app.service.PendingDownloadRequest
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +30,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Immutable
+data class PendingSystemDelete(
+    val recordIds: Set<String>,
+    val uris: List<Uri>,
+)
 
 @Immutable
 data class ConvertUiState(
@@ -71,12 +82,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
+    private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val toastMessages: SharedFlow<String> = _toastMessages.asSharedFlow()
+
     private val _switchToConvertEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
     val switchToConvertEvents: SharedFlow<Unit> = _switchToConvertEvents.asSharedFlow()
+
+    private val _systemDeleteRequests = MutableSharedFlow<PendingSystemDelete>(extraBufferCapacity = 2)
+    val systemDeleteRequests: SharedFlow<PendingSystemDelete> = _systemDeleteRequests.asSharedFlow()
 
     private var fetchJob: Job? = null
     private var activeFetchProcessId: String? = null
     private var fetchSeq = 0
+
+    private val isControlsLocked: Boolean
+        get() = downloadState.value is DownloadState.Active || downloadState.value is DownloadState.Completed
 
     fun onUrlChanged(newUrl: String) {
         _uiState.update { it.copy(urlInput = newUrl, fetchError = null) }
@@ -95,7 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onFormatSelected(format: MediaFormat) {
-        if (downloadState.value is DownloadState.Active) return
+        if (isControlsLocked) return
         _uiState.update { state ->
             val info = state.mediaInfo
             val bestAudId = if (info != null && !info.isPlaylist) {
@@ -108,15 +128,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onVideoStreamSelected(formatId: String) {
+        if (isControlsLocked) return
         _uiState.update { it.copy(selectedVideoFormatId = formatId) }
     }
 
     fun onAudioStreamSelected(formatId: String) {
+        if (isControlsLocked) return
         _uiState.update { it.copy(selectedAudioFormatId = formatId) }
     }
 
     fun togglePlaylistEntry(entryId: String) {
-        if (downloadState.value is DownloadState.Active) return
+        if (isControlsLocked) return
         _uiState.update { state ->
             val updated = if (entryId in state.selectedPlaylistIds) {
                 state.selectedPlaylistIds - entryId
@@ -128,7 +150,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAllPlaylistEntriesSelected(selectAll: Boolean) {
-        if (downloadState.value is DownloadState.Active) return
+        if (isControlsLocked) return
         _uiState.update { state ->
             val ids = if (selectAll) {
                 state.mediaInfo?.playlistEntries?.map { it.id }?.toSet().orEmpty()
@@ -141,7 +163,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun pickDefaultAudioId(info: MediaInfo, format: MediaFormat): String? {
         if (format == MediaFormat.MP4) {
-            // Prefer AAC (m4a) for universally compatible zero-transcode MP4 muxing
             val aac = info.audioStreams.firstOrNull {
                 it.codecLabel.equals("AAC", ignoreCase = true) || it.ext.equals("m4a", ignoreCase = true)
             }
@@ -216,6 +237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startDownload(context: Context) {
+        if (isControlsLocked) return
         val state = _uiState.value
         val info = state.mediaInfo ?: return
         if (!state.canDownload) return
@@ -275,13 +297,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun removeHistoryItem(id: String) {
-        app.historyStore.remove(id)
+    /**
+     * Permanently deletes the selected files from device storage and removes them from history.
+     */
+    fun deleteRecordsFromDevice(context: Context, recordIds: Set<String>) {
+        if (recordIds.isEmpty()) return
+        val targets = historyRecords.value.filter { it.id in recordIds }
+        if (targets.isEmpty()) return
+
+        viewModelScope.launch {
+            val deletedIds = mutableSetOf<String>()
+            val consentIds = mutableSetOf<String>()
+            val consentUris = mutableListOf<Uri>()
+            var failedCount = 0
+
+            withContext(Dispatchers.IO) {
+                for (rec in targets) {
+                    when (val res = MediaStoreSaver.deleteFromDevice(context, rec)) {
+                        DeleteFileResult.Deleted -> deletedIds.add(rec.id)
+                        is DeleteFileResult.NeedsSystemConsent -> {
+                            consentIds.add(rec.id)
+                            consentUris.add(res.uri)
+                        }
+                        DeleteFileResult.Failed -> failedCount++
+                    }
+                }
+            }
+
+            if (deletedIds.isNotEmpty()) {
+                app.historyStore.removeMany(deletedIds)
+            }
+
+            if (consentUris.isNotEmpty()) {
+                _systemDeleteRequests.tryEmit(PendingSystemDelete(consentIds, consentUris))
+                return@launch
+            }
+
+            val toastMsg = when {
+                deletedIds.size == 1 && failedCount == 0 -> {
+                    val name = targets.firstOrNull { it.id in deletedIds }?.fileName ?: "file"
+                    "Deleted $name from device"
+                }
+                deletedIds.isNotEmpty() && failedCount == 0 ->
+                    "Deleted ${deletedIds.size} files from device"
+                deletedIds.isNotEmpty() ->
+                    "Deleted ${deletedIds.size} files ($failedCount could not be removed)"
+                else ->
+                    "Could not delete file from device storage"
+            }
+            _toastMessages.tryEmit(toastMsg)
+        }
     }
 
-    fun clearHistory() {
-        app.historyStore.clearAll()
-        _snackbarMessages.tryEmit("Download history cleared")
+    fun onSystemDeleteCompleted(pending: PendingSystemDelete, approved: Boolean) {
+        if (approved) {
+            app.historyStore.removeMany(pending.recordIds)
+            val count = pending.recordIds.size
+            _toastMessages.tryEmit(
+                if (count == 1) "Deleted file from device" else "Deleted $count files from device",
+            )
+        } else {
+            _toastMessages.tryEmit("Delete cancelled")
+        }
+    }
+
+    fun deleteAllHistoryFromDevice(context: Context) {
+        val allIds = historyRecords.value.map { it.id }.toSet()
+        deleteRecordsFromDevice(context, allIds)
     }
 
     override fun onCleared() {

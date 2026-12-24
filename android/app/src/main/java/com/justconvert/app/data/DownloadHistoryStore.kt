@@ -31,6 +31,15 @@ class DownloadHistoryStore(context: Context) {
         }
     }
 
+    fun removeMany(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        synchronized(lock) {
+            val updated = _records.value.filterNot { it.id in ids }
+            _records.value = updated
+            writeToDisk(updated)
+        }
+    }
+
     fun clearAll() {
         synchronized(lock) {
             _records.value = emptyList()

@@ -1,16 +1,20 @@
 package com.justconvert.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
@@ -64,6 +68,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.justconvert.app.data.DownloadRecord
 import com.justconvert.app.ui.MainViewModel
+import com.justconvert.app.ui.PendingSystemDelete
 import com.justconvert.app.ui.screens.ConvertScreen
 import com.justconvert.app.ui.screens.DownloadsScreen
 import com.justconvert.app.ui.theme.JustConvertColors
@@ -146,10 +151,44 @@ private fun JustConvertRoot(
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var awaitingNotifPermission by remember { mutableStateOf(false) }
+    var activeSystemDelete by remember { mutableStateOf<PendingSystemDelete?>(null) }
+
+    val systemDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val pending = activeSystemDelete
+        activeSystemDelete = null
+        if (pending != null) {
+            viewModel.onSystemDeleteCompleted(pending, approved = result.resultCode == Activity.RESULT_OK)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarMessages.collect { message ->
             snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.toastMessages.collect { message ->
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.systemDeleteRequests.collect { pending ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activeSystemDelete = pending
+                runCatching {
+                    val pi = MediaStore.createDeleteRequest(context.contentResolver, pending.uris)
+                    systemDeleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                }.onFailure {
+                    activeSystemDelete = null
+                    viewModel.onSystemDeleteCompleted(pending, approved = false)
+                }
+            } else {
+                viewModel.onSystemDeleteCompleted(pending, approved = false)
+            }
         }
     }
 
@@ -205,8 +244,8 @@ private fun JustConvertRoot(
                 records = history,
                 onOpenRecord = onOpenRecord,
                 onShareRecord = onShareRecord,
-                onRemoveRecord = viewModel::removeHistoryItem,
-                onClearAll = viewModel::clearHistory,
+                onDeleteRecords = { ids -> viewModel.deleteRecordsFromDevice(context, ids) },
+                onDeleteAll = { viewModel.deleteAllHistoryFromDevice(context) },
                 modifier = innerMod,
             )
         }

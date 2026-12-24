@@ -55,7 +55,7 @@ class JustConvertApp:
     WINDOW_W = 560
     IDLE_H = 384
     VIDEO_H = 476
-    PLAYLIST_H = 582
+    PLAYLIST_H = 594
     PLACEHOLDER = "Paste YouTube video or playlist URL here..."
 
     def __init__(self):
@@ -80,7 +80,7 @@ class JustConvertApp:
         if not self._header_logo and self._icon:
             self._header_logo = self._icon.subsample(max(1, round(self._icon.width() / 32)))
 
-        self.is_processing = self.is_downloading = self.app_closed = False
+        self.is_processing = self.is_downloading = self.is_completed = self.app_closed = False
         self.current_yt = self.current_playlist = self.vidtag = self.audtag = None
         self.current_playlist_items: list[dict] = []
         self.mp4_options: dict[str, int] = {}
@@ -181,8 +181,8 @@ class JustConvertApp:
         self.aud_dropdown = DarkDropdown(self.stream_panel, 232, 30, "Audio stream...", lambda c: setattr(self, "audtag", self.mp3_options.get(c)))
         self.aud_only_dropdown = DarkDropdown(self.stream_panel, content_w - 28, 30, "Audio stream...", lambda c: setattr(self, "audtag", self.mp3_options.get(c)))
 
-        # Playlist Checkable Video List (shown in playlist mode)
-        self.playlist_checklist = PlaylistChecklist(self.outer, content_w, 178, on_change=self._on_playlist_selection_change)
+        # Playlist Checkable Video List (capped to 5 visible rows with scrollbar)
+        self.playlist_checklist = PlaylistChecklist(self.outer, content_w, 190, on_change=self._on_playlist_selection_change)
 
         # Bottom Progress & Output Section (self-contained canvas moved smoothly on resize)
         self.bottom_bar = Canvas(self.outer, width=content_w, height=100, bg=COLORS["bg"], highlightthickness=0, bd=0)
@@ -223,7 +223,7 @@ class JustConvertApp:
             self.outer.itemconfigure(self.media_title_id, state="hidden")
             self.preview_card.place(x=pad_x, y=172)
             self.playlist_checklist.place(x=pad_x, y=270)
-            bottom_y = 462
+            bottom_y = 474
         else:
             target_h = self.IDLE_H
             self.outer.itemconfigure(self.media_title_id, state="normal")
@@ -393,14 +393,14 @@ class JustConvertApp:
         sys.exit(0)
 
     def _on_format_change(self, _fmt: str):
-        if not self.is_downloading:
+        if not self.is_downloading and not self.is_completed:
             if self.current_yt:
                 self._display_streams(self.current_yt, self._file_type(), reload_thumb=False)
             elif self.current_playlist:
                 self._refresh_playlist_header()
 
     def _on_playlist_selection_change(self, selected: int, total: int):
-        if self.is_downloading:
+        if self.is_downloading or self.is_completed:
             return
         self.download_btn.set_disabled(selected == 0)
         fmt = self.format_toggle.value
@@ -424,9 +424,12 @@ class JustConvertApp:
         self._thumb_photo = None
         self._set_text(self.stream_panel, self.panel_hint_id, "Available video & audio streams will appear here after fetching", COLORS["text_muted"])
         self.current_yt = self.current_playlist = self.vidtag = self.audtag = None
-        self.current_playlist_items, self.is_processing = [], False
+        self.current_playlist_items, self.is_processing, self.is_completed = [], False, False
         self.mp4_options.clear()
         self.mp3_options.clear()
+        self.playlist_checklist.set_disabled(False)
+        for dd in (self.vid_dropdown, self.aud_dropdown, self.aud_only_dropdown):
+            dd.set_disabled(False)
         self._set_layout_mode("idle")
 
         self.outer.focus_set()
@@ -609,7 +612,7 @@ class JustConvertApp:
     # Step 2: Download & Convert
     # -----------------------------------------------------------------------
     def _on_download_click(self):
-        if self.app_closed or self.is_downloading:
+        if self.app_closed or self.is_downloading or self.is_completed:
             if self.is_downloading:
                 DarkDialog.show(self.root, "Download in Progress", "A download is already in progress. Please wait.")
             return
@@ -657,14 +660,21 @@ class JustConvertApp:
             self.progress_bar.set_progress(0)
 
     def _finish_download(self, out_path: str, is_folder: bool, summary: str, msg: str, dialog_kind: str = "success"):
-        self._lock_download(False)
+        self.is_downloading = False
+        self.is_completed = True
+        self.download_btn.set_disabled(True)
+        self.download_btn.set_text("Downloaded")
+        self.format_toggle.set_disabled(True)
+        self.playlist_checklist.set_disabled(True)
+        for dd in (self.vid_dropdown, self.aud_dropdown, self.aud_only_dropdown):
+            dd.set_disabled(True)
+        self.reset_btn.set_disabled(False)
         self.last_output_path, self.last_output_is_folder = out_path, is_folder
         self.open_folder_btn.set_disabled(False)
         self.progress_bar.set_progress(100)
         self._set_status("Conversion completed  •  100%", COLORS["text"])
         self._set_checkmark(True)
         self._set_file_info(summary, COLORS["text_muted"])
-        self._reset_ui(clear_url=True, keep_last_result=True)
         title = "Download Complete" if dialog_kind == "success" else "Completed with Skipped Items"
         DarkDialog.show(self.root, title, msg, kind=dialog_kind)
 

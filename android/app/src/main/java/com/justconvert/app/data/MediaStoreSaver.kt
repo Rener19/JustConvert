@@ -11,6 +11,12 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.IOException
 
+sealed interface DeleteFileResult {
+    data object Deleted : DeleteFileResult
+    data class NeedsSystemConsent(val uri: Uri) : DeleteFileResult
+    data object Failed : DeleteFileResult
+}
+
 object MediaStoreSaver {
 
     fun saveToDevice(
@@ -27,6 +33,59 @@ object MediaStoreSaver {
             saveWithMediaStoreQ(context, sourceFile, displayName, format)
         } else {
             saveLegacyPublicDir(context, sourceFile, displayName, format)
+        }
+    }
+
+    /**
+     * Permanently deletes the downloaded file from device storage (MediaStore on API 29+, public dir on API 26-28).
+     */
+    fun deleteFromDevice(context: Context, record: DownloadRecord): DeleteFileResult {
+        val uri = runCatching { Uri.parse(record.contentUri) }.getOrNull()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri != null && uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY) {
+            return try {
+                val deleted = context.contentResolver.delete(uri, null, null)
+                if (deleted > 0) {
+                    DeleteFileResult.Deleted
+                } else {
+                    // Check if the file was already removed externally; if not, try matching by display name + path
+                    val stillExists = runCatching {
+                        context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)?.use { it.moveToFirst() } ?: false
+                    }.getOrDefault(false)
+                    if (!stillExists) {
+                        DeleteFileResult.Deleted
+                    } else {
+                        DeleteFileResult.NeedsSystemConsent(uri)
+                    }
+                }
+            } catch (_: SecurityException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    DeleteFileResult.NeedsSystemConsent(uri)
+                } else {
+                    DeleteFileResult.Failed
+                }
+            } catch (_: Exception) {
+                DeleteFileResult.Failed
+            }
+        }
+
+        // Legacy API 26-28 or FileProvider path fallback
+        return try {
+            @Suppress("DEPRECATION")
+            val baseDir = when (record.format) {
+                MediaFormat.MP4 -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                MediaFormat.MP3 -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+            }
+            val targetFile = File(File(baseDir, "JustConvert"), record.fileName)
+            if (targetFile.exists()) {
+                val ok = targetFile.delete()
+                MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
+                if (ok) DeleteFileResult.Deleted else DeleteFileResult.Failed
+            } else {
+                DeleteFileResult.Deleted
+            }
+        } catch (_: Exception) {
+            DeleteFileResult.Failed
         }
     }
 

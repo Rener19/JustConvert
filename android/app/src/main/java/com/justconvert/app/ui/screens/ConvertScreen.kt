@@ -23,19 +23,16 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.style.TextOverflow
-import coil.compose.AsyncImage
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -44,7 +41,10 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -61,12 +61,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.justconvert.app.data.DownloadRecord
 import com.justconvert.app.data.DownloadState
 import com.justconvert.app.data.MediaFormat
@@ -108,7 +116,9 @@ fun ConvertScreen(
     val haptics = LocalHapticFeedback.current
     val reducedMotion = rememberReducedMotion()
     val isDownloading = downloadState is DownloadState.Active
-    val isInputEditable = !uiState.isFetching && !isDownloading && uiState.mediaInfo == null
+    val isCompleted = downloadState is DownloadState.Completed
+    val isControlsLocked = isDownloading || isCompleted
+    val isInputEditable = !uiState.isFetching && !isControlsLocked && uiState.mediaInfo == null
 
     var showVideoSheet by remember { mutableStateOf(false) }
     var showAudioSheet by remember { mutableStateOf(false) }
@@ -150,7 +160,7 @@ fun ConvertScreen(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onFormatChange(fmt)
                             },
-                            enabled = !isDownloading,
+                            enabled = !isControlsLocked,
                             shape = SegmentedButtonDefaults.itemShape(index = index, count = MediaFormat.entries.size),
                             colors = SegmentedButtonDefaults.colors(
                                 activeContainerColor = JustConvertColors.SurfaceActive,
@@ -220,6 +230,7 @@ fun ConvertScreen(
 
                     val downloadLabel = when {
                         isDownloading -> "Converting..."
+                        isCompleted -> "Downloaded"
                         uiState.mediaInfo.isPlaylist -> {
                             val n = uiState.selectedPlaylistCount
                             if (n == 0) "Select videos"
@@ -231,9 +242,9 @@ fun ConvertScreen(
                     BrandGradientButton(
                         text = downloadLabel,
                         onClick = onDownloadClick,
-                        enabled = uiState.canDownload && !isDownloading,
+                        enabled = uiState.canDownload && !isControlsLocked,
                         loading = isDownloading,
-                        leadingIcon = Icons.Rounded.Download,
+                        leadingIcon = if (isCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -296,6 +307,10 @@ fun ConvertScreen(
                             val totalCount = info.playlistEntries.size
                             val selectedCount = uiState.selectedPlaylistCount
                             val allSelected = selectedCount == totalCount && totalCount > 0
+                            val listState = rememberLazyListState()
+                            val rowHeightDp = 66.dp
+                            val visibleRows = totalCount.coerceAtMost(5)
+                            val containerHeightDp = rowHeightDp * visibleRows
 
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
@@ -314,103 +329,136 @@ fun ConvertScreen(
                                         Text(
                                             text = "$selectedCount of $totalCount selected (${uiState.selectedFormat.label})",
                                             style = MaterialTheme.typography.labelLarge.merge(TabularNumeralStyle),
-                                            color = JustConvertColors.TextPrimary,
+                                            color = if (isControlsLocked) JustConvertColors.TextMuted else JustConvertColors.TextPrimary,
                                         )
                                         TextButton(
                                             onClick = {
                                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 onSetAllPlaylistSelected(!allSelected)
                                             },
-                                            enabled = !isDownloading,
+                                            enabled = !isControlsLocked,
                                         ) {
                                             Text(
                                                 text = if (allSelected) "Deselect all" else "Select all",
-                                                color = if (isDownloading) JustConvertColors.TextMuted else JustConvertColors.Teal,
+                                                color = if (isControlsLocked) JustConvertColors.TextMuted else JustConvertColors.Teal,
                                             )
                                         }
                                     }
 
                                     HorizontalDivider(color = JustConvertColors.Border)
 
-                                    Column(
+                                    LazyColumn(
+                                        state = listState,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(max = 320.dp)
-                                            .verticalScroll(rememberScrollState()),
+                                            .height(containerHeightDp)
+                                            .drawWithContent {
+                                                drawContent()
+                                                if (totalCount > 5) {
+                                                    val layoutInfo = listState.layoutInfo
+                                                    val visibleCount = layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+                                                    val trackPad = 6.dp.toPx()
+                                                    val barWidth = 3.5.dp.toPx()
+                                                    val trackHeight = (size.height - trackPad * 2).coerceAtLeast(1f)
+                                                    val thumbHeight = (trackHeight * (visibleCount.toFloat() / totalCount))
+                                                        .coerceAtLeast(24.dp.toPx())
+                                                        .coerceAtMost(trackHeight)
+                                                    val maxIndex = (totalCount - visibleCount).coerceAtLeast(1)
+                                                    val scrollFrac = (listState.firstVisibleItemIndex.toFloat() / maxIndex).coerceIn(0f, 1f)
+                                                    val thumbTop = trackPad + (trackHeight - thumbHeight) * scrollFrac
+                                                    val barX = size.width - barWidth - 3.dp.toPx()
+                                                    drawRoundRect(
+                                                        color = Color(0x552A3442),
+                                                        topLeft = Offset(barX, trackPad),
+                                                        size = Size(barWidth, trackHeight),
+                                                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
+                                                    )
+                                                    drawRoundRect(
+                                                        color = JustConvertColors.Teal.copy(alpha = 0.85f),
+                                                        topLeft = Offset(barX, thumbTop),
+                                                        size = Size(barWidth, thumbHeight),
+                                                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
+                                                    )
+                                                }
+                                            },
                                     ) {
-                                        info.playlistEntries.forEachIndexed { idx, entry ->
+                                        itemsIndexed(
+                                            items = info.playlistEntries,
+                                            key = { idx, item -> "${item.id}_$idx" },
+                                        ) { idx, entry ->
                                             val isChecked = entry.id in uiState.selectedPlaylistIds
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clickable(enabled = !isDownloading) {
-                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        onTogglePlaylistEntry(entry.id)
-                                                    }
-                                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            ) {
-                                                Checkbox(
-                                                    checked = isChecked,
-                                                    onCheckedChange = if (isDownloading) null else { _ ->
-                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        onTogglePlaylistEntry(entry.id)
-                                                    },
-                                                    enabled = !isDownloading,
-                                                    colors = CheckboxDefaults.colors(
-                                                        checkedColor = JustConvertColors.Teal,
-                                                        uncheckedColor = JustConvertColors.BorderStrong,
-                                                        checkmarkColor = Color.White,
-                                                        disabledCheckedColor = JustConvertColors.Teal.copy(alpha = 0.45f),
-                                                        disabledUncheckedColor = JustConvertColors.Border,
-                                                    ),
-                                                )
+                                            Column {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(rowHeightDp - 1.dp)
+                                                        .clickable(enabled = !isControlsLocked) {
+                                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            onTogglePlaylistEntry(entry.id)
+                                                        }
+                                                        .padding(start = 6.dp, end = if (totalCount > 5) 14.dp else 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Checkbox(
+                                                        checked = isChecked,
+                                                        onCheckedChange = if (isControlsLocked) null else { _ ->
+                                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            onTogglePlaylistEntry(entry.id)
+                                                        },
+                                                        enabled = !isControlsLocked,
+                                                        colors = CheckboxDefaults.colors(
+                                                            checkedColor = JustConvertColors.Teal,
+                                                            uncheckedColor = JustConvertColors.BorderStrong,
+                                                            checkmarkColor = Color.White,
+                                                            disabledCheckedColor = JustConvertColors.Teal.copy(alpha = 0.4f),
+                                                            disabledUncheckedColor = JustConvertColors.Border,
+                                                        ),
+                                                    )
 
-                                                if (!entry.thumbnailUrl.isNullOrBlank()) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .width(60.dp)
-                                                            .height(34.dp)
-                                                            .clip(RoundedCornerShape(6.dp))
-                                                            .background(JustConvertColors.SurfaceActive),
+                                                    if (!entry.thumbnailUrl.isNullOrBlank()) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .width(58.dp)
+                                                                .height(33.dp)
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(JustConvertColors.SurfaceActive),
+                                                        ) {
+                                                            AsyncImage(
+                                                                model = entry.thumbnailUrl,
+                                                                contentDescription = null,
+                                                                contentScale = ContentScale.Crop,
+                                                                alpha = if (isChecked && !isControlsLocked) 1f else 0.45f,
+                                                                modifier = Modifier.fillMaxSize(),
+                                                            )
+                                                        }
+                                                    }
+
+                                                    Column(
+                                                        modifier = Modifier.weight(1f),
+                                                        verticalArrangement = Arrangement.spacedBy(1.dp),
                                                     ) {
-                                                        AsyncImage(
-                                                            model = entry.thumbnailUrl,
-                                                            contentDescription = null,
-                                                            contentScale = ContentScale.Crop,
-                                                            alpha = if (isChecked) 1f else 0.4f,
-                                                            modifier = Modifier.fillMaxSize(),
+                                                        Text(
+                                                            text = entry.title,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = if (isChecked && !isControlsLocked) JustConvertColors.TextPrimary else JustConvertColors.TextMuted,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        val dur = MediaParser.formatDuration(entry.durationSeconds)
+                                                        Text(
+                                                            text = if (dur.isNotBlank()) "#${idx + 1}  •  $dur" else "#${idx + 1}",
+                                                            style = MaterialTheme.typography.labelMedium.merge(TabularNumeralStyle),
+                                                            color = JustConvertColors.TextMuted,
                                                         )
                                                     }
                                                 }
-
-                                                Column(
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .padding(end = 8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                                ) {
-                                                    Text(
-                                                        text = entry.title,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = if (isChecked) JustConvertColors.TextPrimary else JustConvertColors.TextMuted,
-                                                        maxLines = 2,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                    val dur = MediaParser.formatDuration(entry.durationSeconds)
-                                                    Text(
-                                                        text = if (dur.isNotBlank()) "#${idx + 1}  •  $dur" else "#${idx + 1}",
-                                                        style = MaterialTheme.typography.labelMedium.merge(TabularNumeralStyle),
-                                                        color = JustConvertColors.TextMuted,
+                                                if (idx < totalCount - 1) {
+                                                    HorizontalDivider(
+                                                        color = JustConvertColors.Border.copy(alpha = 0.6f),
+                                                        modifier = Modifier.padding(horizontal = 12.dp),
                                                     )
                                                 }
-                                            }
-                                            if (idx < totalCount - 1) {
-                                                HorizontalDivider(
-                                                    color = JustConvertColors.Border.copy(alpha = 0.6f),
-                                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                                )
                                             }
                                         }
                                     }
@@ -423,7 +471,7 @@ fun ConvertScreen(
                                     label = "Video Stream",
                                     value = vid?.displayTitle ?: "Unavailable",
                                     subtitle = vid?.displaySubtitle.orEmpty(),
-                                    enabled = !isDownloading && info.videoStreams.isNotEmpty(),
+                                    enabled = !isControlsLocked && info.videoStreams.isNotEmpty(),
                                     onClick = { showVideoSheet = true },
                                 )
                             }
@@ -436,7 +484,7 @@ fun ConvertScreen(
                                 },
                                 value = aud?.displayTitle ?: "Unavailable",
                                 subtitle = aud?.displaySubtitle.orEmpty(),
-                                enabled = !isDownloading && info.audioStreams.isNotEmpty(),
+                                enabled = !isControlsLocked && info.audioStreams.isNotEmpty(),
                                 onClick = { showAudioSheet = true },
                             )
                         }

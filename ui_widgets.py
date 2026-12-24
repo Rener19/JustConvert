@@ -565,10 +565,11 @@ class DarkDropdown(_CanvasControl):
 
 
 class PlaylistChecklist(Canvas):
-    """Scrollable dark checklist for selecting/deselecting playlist videos."""
+    """Scrollable dark checklist capped to 5 visible rows with mousewheel and draggable scrollbar."""
 
     HEADER_H = 30
     ROW_H = 30
+    MAX_VISIBLE = 5
 
     def __init__(self, parent, width: int, height: int, on_change=None, bg=COLORS["surface_dark"]):
         super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
@@ -580,11 +581,14 @@ class PlaylistChecklist(Canvas):
         self._hover_row = -1
         self._hover_toggle = False
         self._disabled = False
+        self._dragging_sb = False
         self._list_top = self.HEADER_H + 4
-        self._vis_rows = max(1, (height - self._list_top - 6) // self.ROW_H)
+        self._vis_rows = min(self.MAX_VISIBLE, max(1, (height - self._list_top - 6) // self.ROW_H))
 
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_click)
         self.bind("<MouseWheel>", self._on_wheel)
         self._redraw()
@@ -637,7 +641,35 @@ class PlaylistChecklist(Canvas):
             self._hover_toggle, self._hover_row = False, -1
             self._redraw()
 
+    def _in_scrollbar(self, x: int, y: int) -> bool:
+        return len(self._items) > self._vis_rows and x >= self._cw - 16 and y >= self._list_top
+
+    def _scroll_to_y(self, y: int):
+        n = len(self._items)
+        if n <= self._vis_rows:
+            return
+        track_top = self._list_top + 2
+        track_h = max(1, self._ch - track_top - 8)
+        frac = max(0.0, min(1.0, (y - track_top) / track_h))
+        max_sc = n - self._vis_rows
+        off = int(round(frac * max_sc))
+        if off != self._scroll_offset:
+            self._scroll_offset = off
+            self._redraw()
+
+    def _on_press(self, e):
+        if self._in_scrollbar(e.x, e.y):
+            self._dragging_sb = True
+            self._scroll_to_y(e.y)
+
+    def _on_drag(self, e):
+        if self._dragging_sb:
+            self._scroll_to_y(e.y)
+
     def _on_click(self, e):
+        if self._dragging_sb:
+            self._dragging_sb = False
+            return
         if self._disabled or not self._items:
             return
         if self._in_toggle_all(e.x, e.y):
@@ -724,8 +756,8 @@ class PlaylistChecklist(Canvas):
             track_h = self._ch - track_top - 8
             th = max(24, int(track_h * (self._vis_rows / total)))
             ty = track_top + int((track_h - th) * (self._scroll_offset / max_sc))
-            draw_box(self, self._cw - 9, track_top, 4, track_h, 2, fill="#1E2733")
-            draw_box(self, self._cw - 9, ty, 4, th, 2, fill="#3D4E63")
+            draw_box(self, self._cw - 10, track_top, 5, track_h, 2.5, fill="#1E2733")
+            draw_box(self, self._cw - 10, ty, 5, th, 2.5, fill=COLORS["border_focus"] if not self._disabled else "#3D4E63")
 
 
 def make_thumbnail_photo(image_bytes: bytes | None, w: int, h: int, radius: int = 8) -> PhotoImage | None:
